@@ -161,6 +161,7 @@ w.add Circle(pos: (0, 0), r: 5), ZIndex 0, Color (1, 0, 0, 1)
 w.add Circle(pos: (3, 1), r: 4), ZIndex 1, Color (0, 1, 0, 1)
 w.add Circle(pos: (-1, 3), r: 4), ZIndex -1, Color (0, 0, 1, 1)
 w.add Circle(pos: (0, 0), r: 1), ZIndex 0, Color (1, 1, 1, 1)
+w.add Circle(pos: (1, 1), r: 2), ZIndex -1, ZIndex 0, ZIndex 1, Color (0, 0, 0, 0.2)  # entity can have multiple distinct statics at once
 
 for z in w.everyUnique(ZIndex).sorted:
   w.forEach (ZIndex z, Circle, Color):
