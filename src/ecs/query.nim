@@ -368,9 +368,13 @@ macro forEachTyped*(w: World, query: untyped, body: untyped, leaves: varargs[typ
         if lf.isVar:
           error("union component bindings do not support `var` components", b.node)
       let firstType = b.orLeaves[0].rt
+      # note: `default(`firstType`)` breaks nim 2.4.2 compiler here, should probably report it
       var chainExpr =
         if b.hasDefaultValue: b.defaultValue
-        else: quote do: default(`firstType`)
+        else: quote do:
+          (block:
+            var defaultVal: `firstType`
+            defaultVal)
       for i in countdown(b.orLeaves.high, 0):
         let lf = b.orLeaves[i]
         let colIdxExpr = makeColIdx(lf)
