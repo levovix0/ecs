@@ -387,3 +387,81 @@ test "anonymous tuple unpacking":
   let named: NamedPair = (TComp1(x: 5), TComp2(y: 6.0))
   let fromNamed = w.spawn named
   check w[fromNamed, NamedPair].a.x == 5
+
+
+test "spawn without components and with a single component":
+  type
+    Single = object
+      v: int
+
+  var w = World()
+  let empty = w.spawn()
+  check w.isAlive(empty)
+  check w.entities[entityIndex(empty)].archetype == Archetype(@[TypeId(0)])
+
+  let one = w.spawn(Single(v: 7))
+  check w[one, Single].v == 7
+
+  w.add()
+  check w.entities.len == 3
+  w.respawn(one)
+  check w.isAlive(one)
+  check not w.hasComponent(one, Single)
+
+
+test "component types that share a runtime type":
+  type
+    Pt = object
+      x, y: int
+    Velo = Pt        ## alias of Pt
+    Mana = int       ## alias of int
+    Stamina = int
+
+  var w = World()
+  var mana: Mana = 10
+  var stamina: Stamina = 20
+
+  let e = w.spawn(mana, Velo(x: 3, y: 4), stamina, Pt(x: 5, y: 6))
+
+  check w[e, Mana] == 10
+  check w[e, Stamina] == 20
+  check w[e, Velo] == Pt(x: 3, y: 4)
+  check w[e, Pt] == Pt(x: 5, y: 6)
+
+
+test "component values and the world are evaluated once, before the entity is allocated":
+  type
+    EvalPos = object
+      x, y: int
+    EvalVel = object
+      dx, dy: int
+
+  var w = World()
+  var log: seq[string]
+
+  proc getWorld(): World =
+    log.add "world"
+    w
+
+  proc mkPos(): EvalPos =
+    log.add "pos"
+    EvalPos(x: 1, y: 1)
+
+  proc mkVel(): EvalVel =
+    log.add "vel"
+    EvalVel(dx: 2, dy: 2)
+
+  let e = getWorld().spawn(mkVel(), mkPos())
+  check log == @["world", "vel", "pos"]
+  check w[e, EvalPos] == EvalPos(x: 1, y: 1)
+  check w[e, EvalVel] == EvalVel(dx: 2, dy: 2)
+
+  # a component value that spawns by itself may grow `w.archetypes` (and rehash it),
+  # so the entity has to look its archetype up only after the values are ready
+  proc nested(): EvalPos =
+    discard w.spawn(42)
+    EvalPos(x: 9, y: 9)
+
+  let outer = w.spawn(nested(), EvalVel(dx: 0, dy: 0))
+  check w[outer, EvalPos] == EvalPos(x: 9, y: 9)
+  check w[outer, EvalVel] == EvalVel(dx: 0, dy: 0)

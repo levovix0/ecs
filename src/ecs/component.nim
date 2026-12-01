@@ -13,7 +13,8 @@ proc doDestroyElem[T](x: var T) {.inline.} =
   `=destroy`(x)
 
 
-proc genComponentRecordObj(typ: NimNode, tid: NimNode, baseTid: int, isStatic: bool): NimNode {.compileTime.} =
+proc genComponentRecordObj(typ: NimNode, tid: NimNode, baseTid: NimNode, isStatic: bool): NimNode {.compileTime.} =
+  ## `baseTid` must be an expression of type `TypeId`; it is ignored unless `isStatic`
   if not isStatic:
     let trivialBranch = nnkObjConstr.newTree(
       bindSym("ComponentRecord"),
@@ -95,7 +96,7 @@ proc genComponentRecordObj(typ: NimNode, tid: NimNode, baseTid: int, isStatic: b
       nnkElse.newTree(fullBranch)
     )
   else:
-    let baseTidNode = newCall(bindSym("TypeId"), newLit(baseTid))
+    let baseTidNode = newCall(bindSym("TypeId"), baseTid)
     let trivialBranch = nnkObjConstr.newTree(
       bindSym("ComponentRecord"),
       nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
@@ -172,30 +173,36 @@ proc genComponentRecordObj(typ: NimNode, tid: NimNode, baseTid: int, isStatic: b
     )
 
 
+macro recordFactories: untyped =
+  ## per-type record builders
+  let tid = genSym(nskParam, "tid")
+  let tidStatic = genSym(nskParam, "tid")
+  let normal = genComponentRecordObj(ident"T", tid, newLit(0), false)
+  let ecsStatic = genComponentRecordObj(ident"T", tidStatic, ident"BaseTid", true)
+  quote do:
+    proc componentRecordFor*[T](`tid`: TypeId): ComponentRecord {.nimcall, raises: [].} =
+      `normal`
+
+    proc ecsStaticComponentRecordFor*[T; BaseTid: static int](`tidStatic`: TypeId): ComponentRecord {.nimcall, raises: [].} =
+      `ecsStatic`
+
+recordFactories()
+
+
 macro componentRecordConstructorFromSym*(x: typed): ComponentRecord =
-  let typ = x.getRuntimeTypeInst
-  let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
-  genComponentRecordObj(typ, tid, 0, false)
+  newCall(
+    nnkBracketExpr.newTree(bindSym("componentRecordFor"), x.getRuntimeTypeInst),
+    newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+  )
 
 
 macro componentRecordFactoryFromSym*(x: typed): untyped =
+  ## `proc(tid: TypeId): ComponentRecord {.nimcall.}` for the type of `x`
   let typ = x.getRuntimeTypeInst
-  let baseTid = typeidFromSym(x)
-  let isStatic = isEcsStaticType(typ)
-  let tidParam = genSym(nskParam, "tid")
-  let body = genComponentRecordObj(typ, tidParam, baseTid, isStatic)
-  nnkLambda.newTree(
-    newEmptyNode(),
-    newEmptyNode(),
-    newEmptyNode(),
-    nnkFormalParams.newTree(
-      bindSym("ComponentRecord"),
-      nnkIdentDefs.newTree(tidParam, bindSym("TypeId"), newEmptyNode())
-    ),
-    nnkPragma.newTree(ident("nimcall")),
-    newEmptyNode(),
-    body
-  )
+  if isEcsStaticType(typ):
+    nnkBracketExpr.newTree(bindSym("ecsStaticComponentRecordFor"), typ, newLit(typeidFromSym(x)))
+  else:
+    nnkBracketExpr.newTree(bindSym("componentRecordFor"), typ)
 
 
 proc addToRecord*[T](wc: var ComponentRecord, val: T) =

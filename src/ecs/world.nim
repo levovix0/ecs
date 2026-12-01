@@ -18,102 +18,9 @@ type
     groupId: int
     isStatic: bool
 
-
-template getOrCreateArchetypeRecord(w: World, archetype: Archetype, orCreate: ArchetypeRecord): ptr ArchetypeRecord =
-  if archetype.len != 0:
-    let pt = w.archetypes.mgetOrPut(archetype, ArchetypeRecord()).addr
-    if pt[].components.len == 0:
-      pt[] = orCreate
-    pt
-  else:
-    nil
-
-
-proc archetypeRecordGetter(w: NimNode, components: seq[NimNode]): NimNode =
-  ## assumes there are no duplicates in components
-  let archetype = archetypeFromSym(components[0..^1])
-  let componentsSorted = components.toSeq.sortedByIt(it.typeidFromSym)
-  var orCreate = nnkBracket.newTree()
-  for x in componentsSorted:
-    orCreate.add newCall(bindSym("componentRecordConstructorFromSym"), x.getRuntimeTypeInst)
-
-  newCall(
-    bindSym("getOrCreateArchetypeRecord"),
-    w,
-    newCall(bindSym("Archetype"), newLit(archetype)),
-    nnkObjConstr.newTree(
-      bindSym("ArchetypeRecord"),
-      nnkExprColonExpr.newTree(
-        ident("components"), nnkPrefix.newTree(ident("@"), orCreate)
-      )
-    )
-  )
-
-
-proc componentOrderRemap(typs: seq[int]): seq[int] =
-  let ordered = typs.deduplicate.sorted
-  for x in typs:
-    result.add ordered.find(x)
-
-
-proc genAssignComponents(w: NimNode, types: seq[NimNode], values: seq[NimNode], entityId: NimNode, entityComponents: NimNode, res: var NimNode) =
-  let orderRemap = componentOrderRemap(types.map(typeidFromSym))
-  for i, typ in types:
-    let val = values[i]
-    res.add nnkCall.newTree(
-      nnkDotExpr.newTree(
-        nnkBracketExpr.newTree(
-          nnkDotExpr.newTree(
-            nnkBracketExpr.newTree(
-              entityComponents
-            ),
-            ident("components")
-          ),
-          newLit(orderRemap[i])
-        ),
-        bindSym("addToRecord")
-      ),
-      (
-        if typ.kind in {nnkSym, nnkIdent} and typ.strVal.eqIdent("EntityId"):
-          entityId
-        else:
-          val
-      )
-    )
-
-
-proc genEntityCtor(entityComponents: NimNode, archetype: Archetype, generationExpr: NimNode): NimNode =
-  static: assert typeid(EntityId).int == 0
-  assert archetype[0] == typeid(EntityId)
-
-  nnkObjConstr.newTree(
-    bindSym("EntityRecord"),
-    nnkExprColonExpr.newTree(
-      ident("archetype"),
-      newCall(bindSym("Archetype"), newLit(archetype))
-    ),
-    nnkExprColonExpr.newTree(
-      ident("index"),
-      newCall(bindSym("int32"),
-        nnkDotExpr.newTree(
-          nnkBracketExpr.newTree(
-            nnkDotExpr.newTree(
-              nnkBracketExpr.newTree(
-                entityComponents
-              ),
-              ident("components")
-            ),
-            newLit(0)
-          ),
-          ident("len")
-        )
-      )
-    ),
-    nnkExprColonExpr.newTree(
-      ident("generation"),
-      generationExpr
-    )
-  )
+  ## a factory that cannot raise: otherwise every `spawn` would be inferred as raising,
+  ## which makes the compiler emit exception-path cleanups at the call site
+  SpawnFactory = proc(tid: TypeId): ComponentRecord {.nimcall, raises: [].}
 
 
 proc allocEntitySlot(w: World): tuple[index: int, generation: int32] =
@@ -123,6 +30,25 @@ proc allocEntitySlot(w: World): tuple[index: int, generation: int32] =
   else:
     result = (w.entities.len, 1'i32)
     w.entities.setLen(w.entities.len + 1)
+
+
+proc preRemoveEntity(w: World, entity: EntityId) =
+  static: assert typeid(EntityId).int == 0
+
+  let ent = w.entities[entityIndex(entity)]
+  let oldComponents = w.archetypes[ent.archetype].addr
+
+  if w.iterDepth > 0:
+    for comp in oldComponents[].components.mitems:
+      callMoveOut(comp.addr, int(ent.index), nil)
+    cast[ptr UncheckedArray[EntityId]](oldComponents[].components[0].data)[][int(ent.index)] = noEntity
+    inc oldComponents[].tombstoneCount
+  else:
+    for comp in oldComponents[].components.mitems:
+      callRemove(comp.addr, int(ent.index), nil)
+    let eids = cast[ptr UncheckedArray[EntityId]](oldComponents[].components[0].data)
+    if int(ent.index) < oldComponents[].components[0].len:
+      w.entities[entityIndex(eids[int(ent.index)])].index = ent.index
 
 
 proc resolveRuntimeArchetype*(
@@ -165,6 +91,180 @@ proc resolveRuntimeArchetype*(
   pt
 
 
+proc newEntityRecord(w: World, entity: EntityId, isRespawn: static bool, rec: ptr ArchetypeRecord, arh: Archetype): EntityId =
+  ## takes an entity slot (`entity`'s own one for `isRespawn`, a fresh one otherwise) and points it at the next row of `rec`
+  when isRespawn:
+    let savedGen = w.entities[entityIndex(entity)].generation
+    preRemoveEntity(w, entity)
+    result = entity
+    w.entities[entityIndex(entity)] = EntityRecord(
+      archetype: arh,
+      index: int32(rec[].components[0].len),
+      generation: savedGen,
+    )
+  else:
+    let eidSlot = allocEntitySlot(w)
+    result = makeEntityId(eidSlot.index, eidSlot.generation)
+    w.entities[eidSlot.index] = EntityRecord(
+      archetype: arh,
+      index: int32(rec[].components[0].len),
+      generation: eidSlot.generation,
+    )
+
+
+proc archetypeRecord(w: World, arh: Archetype): ptr ArchetypeRecord =
+  ## the record for `arh`, inserted empty (`components.len == 0`) if the archetype is new
+  # without intermediate let to .addr, it makes a copy, be careful
+  result = w.archetypes.mgetOrPut(arh, ArchetypeRecord()).addr
+
+
+proc fillArchetypeRecord(rec: ptr ArchetypeRecord, arh: openArray[TypeId], factories: openArray[SpawnFactory]) =
+  ## fills a fresh record: `factories[k]` builds the one for `arh[k]`
+  var comps = newSeq[ComponentRecord](arh.len)
+  for k, factory in factories:
+    comps[k] = factory(arh[k])
+  rec[] = ArchetypeRecord(components: comps)
+
+
+proc spawnInto[Values: tuple; N, M: static int](
+  w: World,
+  entity: EntityId,              ## entity to rebuild; `noEntity` when spawning a new one
+  isRespawn: static bool,
+  arh: static array[N, TypeId],  ## sorted unique type ids, `EntityId` (0) always first
+  slots: static array[M, int],   ## for every value: its column in `arh`
+  values: Values,
+): EntityId =
+  ## `slots` is only indexed here: a zero-length `static array` cannot be passed on to another generic (`cannot instantiate: 'M'`),
+  ## nor read as an `openArray` (garbage instead of emptiness) on Nim 2.4.2
+  const carh: Archetype = Archetype(@arh)
+  let pt = w.archetypeRecord(carh)
+  if pt[].components.len == 0:
+    var factories: array[N, SpawnFactory]
+    factories[0] = componentRecordFor[EntityId]
+    # `fieldPairs` is used for the precise type of every value; its key is a name, hence the counter
+    var i = 0
+    for _, f in values.fieldPairs:
+      factories[slots[i]] = componentRecordFor[typeof(f)]
+      inc i
+    fillArchetypeRecord(pt, arh, factories)
+
+  result = newEntityRecord(w, entity, isRespawn, pt, carh)
+  pt[].components[0].addToRecord(result)
+  var i = 0
+  for _, f in values.fieldPairs:
+    pt[].components[slots[i]].addToRecord(f)
+    inc i
+
+
+proc spawnRuntimeInto[Values: tuple; N: static int](
+  w: World,
+  entity: EntityId,
+  isRespawn: static bool,
+  specs: array[N, RuntimeCompSpec],  ## `EntityId` first, then one per value
+  values: Values,
+): EntityId =
+  ## same as `spawnInto`, for component sets with `{.ecsStatic.}` values:
+  ## their type ids are hashes of the values, so the archetype is only resolved at runtime
+  var arh: Archetype
+  var slots: seq[int]
+  let pt = resolveRuntimeArchetype(w, specs, arh, slots)
+
+  result = newEntityRecord(w, entity, isRespawn, pt, arh)
+  pt[].components[slots[0]].addToRecord(result)
+  var i = 0
+  for _, f in values.fieldPairs:
+    if slots[i + 1] != -1:  # overridden by a later value of the same type
+      pt[].components[slots[i + 1]].addToRecord(f)
+    inc i
+
+
+proc componentOrderRemap(typs: seq[int]): seq[int] =
+  let ordered = typs.deduplicate.sorted
+  for x in typs:
+    result.add ordered.find(x)
+
+
+proc parseComponentsForSpawn(items: seq[ParsedSpawnItem]): tuple[types: seq[NimNode], values: seq[NimNode]] =
+  var exists: Table[int, tuple[groupId: int, idx: int]]  # typeId -> groupId
+  for item in items:
+    let tid = item.typ.typeidFromSym
+    if tid in exists:
+      if exists[tid].groupId == item.groupId:
+        error("component of this type has already been listed", item.typ)
+      else:
+        result.types[exists[tid].idx] = item.typ
+        result.values[exists[tid].idx] = item.val
+        exists[tid].groupId = item.groupId
+    else:
+      result.types.add item.typ
+      result.values.add item.val
+      exists[tid] = (item.groupId, result.types.high)
+
+
+proc valuesTuple(values: seq[NimNode]): NimNode =
+  ## `(v0, v1, ...)`; a 1-tuple has to be spelled with a field name, plain `(v0)` is just `v0`
+  if values.len == 1:
+    nnkTupleConstr.newTree(nnkExprColonExpr.newTree(genSym(nskField, "Field0"), values[0]))
+  else:
+    nnkTupleConstr.newTree(values)
+
+
+proc genSpawnCall(w, entity: NimNode, items: seq[ParsedSpawnItem], isRespawn: bool): NimNode =
+  ## a single `spawnInto` call, which is instantiated once per set of component types
+  let (expandedTypes, expandedValues) = parseComponentsForSpawn(items)
+  let compTypes = bindSym("EntityId") & expandedTypes
+  let archetype = archetypeFromSym(compTypes)
+  doAssert archetype[0] == typeid(EntityId)
+
+  var arh = nnkBracket.newTree()
+  for tid in archetype:
+    arh.add newLit(tid)
+  var slots = nnkBracket.newTree()
+  for slot in componentOrderRemap(compTypes.map(typeidFromSym))[1..^1]:
+    slots.add newLit(slot)
+
+  newCall(
+    bindSym("spawnInto"),
+    w, entity, newLit(isRespawn), arh, slots, valuesTuple(expandedValues)
+  )
+
+
+proc genRuntimeSpawnCall(w, entity: NimNode, items: seq[ParsedSpawnItem], isRespawn: bool): NimNode =
+  ## a single `spawnRuntimeInto` call, with the component specs evaluated at the call site
+  # Compile-time duplicate check for non-static components in the same group
+  var nonStaticSeen: Table[int, int]
+  for item in items:
+    if not item.isStatic:
+      let tid = item.typ.typeidFromSym
+      if tid in nonStaticSeen and nonStaticSeen[tid] == item.groupId:
+        error("component of this type has already been listed", item.typ)
+      nonStaticSeen[tid] = item.groupId
+
+  var specs = nnkBracket.newTree()
+  template spec(tid, groupId, origIdx, typ: NimNode): NimNode =
+    nnkObjConstr.newTree(
+      bindSym("RuntimeCompSpec"),
+      nnkExprColonExpr.newTree(ident("tid"), tid),
+      nnkExprColonExpr.newTree(ident("groupId"), groupId),
+      nnkExprColonExpr.newTree(ident("origIdx"), origIdx),
+      nnkExprColonExpr.newTree(ident("factory"), newCall(bindSym("componentRecordFactoryFromSym"), typ)),
+    )
+
+  # index 0 is always EntityId
+  specs.add spec(newCall(bindSym("TypeId"), newLit(0)), newLit(-1), newLit(0), bindSym("EntityId"))
+  for i, item in items:
+    let tid =
+      if item.isStatic:
+        newCall(bindSym("ecsStaticTypeIdImpl"), newCall(bindSym("TypeId"), newLit(item.typ.typeidFromSym)), item.val)
+      else:
+        newCall(bindSym("TypeId"), newLit(item.typ.typeidFromSym))
+    specs.add spec(tid, newLit(item.groupId), newLit(i + 1), item.typ.getRuntimeTypeInst)
+
+  var values: seq[NimNode]
+  for item in items: values.add item.val
+  newCall(bindSym("spawnRuntimeInto"), w, entity, newLit(isRespawn), specs, valuesTuple(values))
+
+
 proc collectSpawnItems(components: openArray[NimNode], scope: NimNode): tuple[items: seq[ParsedSpawnItem], hasStatic: bool] =
   var lastGroupId = 0
 
@@ -200,152 +300,15 @@ proc collectSpawnItems(components: openArray[NimNode], scope: NimNode): tuple[it
       pushItem(comp, comp, 0, result.items, result.hasStatic, scope)
 
 
-proc parseComponentsForSpawn(items: seq[ParsedSpawnItem]): tuple[types: seq[NimNode], values: seq[NimNode]] =
-  var exists: Table[int, tuple[groupId: int, idx: int]]  # typeId -> groupId
-  for item in items:
-    let tid = item.typ.typeidFromSym
-    if tid in exists:
-      if exists[tid].groupId == item.groupId:
-        error("component of this type has already been listed", item.typ)
-      else:
-        result.types[exists[tid].idx] = item.typ
-        result.values[exists[tid].idx] = item.val
-        exists[tid].groupId = item.groupId
-    else:
-      result.types.add item.typ
-      result.values.add item.val
-      exists[tid] = (item.groupId, result.types.high)
-
-
-proc genRuntimeSpawnSetup(
-  w: NimNode,
-  items: seq[ParsedSpawnItem],
-  outArhSym, outSlotsSym, entityComponentsSym: NimNode,
-  scope: var NimNode,
-) =
-  # Compile-time duplicate check for non-static components in the same group
-  var nonStaticSeen: Table[int, int]
-  for item in items:
-    if not item.isStatic:
-      let tid = item.typ.typeidFromSym
-      if tid in nonStaticSeen and nonStaticSeen[tid] == item.groupId:
-        error("component of this type has already been listed", item.typ)
-      nonStaticSeen[tid] = item.groupId
-
-  let specsBracket = nnkBracket.newTree()
-  # Index 0 is always EntityId
-  specsBracket.add nnkObjConstr.newTree(
-    bindSym("RuntimeCompSpec"),
-    nnkExprColonExpr.newTree(ident("tid"), newCall(bindSym("TypeId"), newLit(0))),
-    nnkExprColonExpr.newTree(ident("groupId"), newLit(-1)),
-    nnkExprColonExpr.newTree(ident("origIdx"), newLit(0)),
-    nnkExprColonExpr.newTree(ident("factory"), newCall(bindSym("componentRecordFactoryFromSym"), bindSym("EntityId"))),
-  )
-
-  for i, item in items:
-    let rt = item.typ.getRuntimeTypeInst
-    let tidExpr =
-      if item.isStatic:
-        let baseTid = newCall(bindSym("TypeId"), newLit(item.typ.typeidFromSym))
-        newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, item.val)
-      else:
-        newCall(bindSym("TypeId"), newLit(item.typ.typeidFromSym))
-    specsBracket.add nnkObjConstr.newTree(
-      bindSym("RuntimeCompSpec"),
-      nnkExprColonExpr.newTree(ident("tid"), tidExpr),
-      nnkExprColonExpr.newTree(ident("groupId"), newLit(item.groupId)),
-      nnkExprColonExpr.newTree(ident("origIdx"), newLit(i + 1)),
-      nnkExprColonExpr.newTree(ident("factory"), newCall(bindSym("componentRecordFactoryFromSym"), rt)),
-    )
-
-  scope.add quote do:
-    var `outArhSym`: Archetype
-    var `outSlotsSym`: seq[int]
-    let `entityComponentsSym` = resolveRuntimeArchetype(`w`, `specsBracket`, `outArhSym`, `outSlotsSym`)
-
-
-proc genRuntimeAssignComponents(
-  items: seq[ParsedSpawnItem],
-  entityId, entityComponentsSym, outSlotsSym: NimNode,
-  scope: var NimNode,
-) =
-  scope.add quote do:
-    `entityComponentsSym`[].components[`outSlotsSym`[0]].addToRecord(`entityId`)
-  for i, item in items:
-    let slotIdxLit = newLit(i + 1)
-    let val = item.val
-    scope.add quote do:
-      if `outSlotsSym`[`slotIdxLit`] != -1:
-        `entityComponentsSym`[].components[`outSlotsSym`[`slotIdxLit`]].addToRecord(`val`)
-
-
 macro spawnImpl*(w: World, components: varargs[typed]): EntityId =
   result = newStmtList()
 
   let (items, hasStatic) = collectSpawnItems(components[0..^1], result)
-  let entityComponents = genSym(nskLet, "entityComponents")
-  let eidSlot = genSym(nskLet, "eidSlot")
 
   if not hasStatic:
-    let (expandedTypes, expandedValues) = parseComponentsForSpawn(items)
-    let compTypes = bindSym("EntityId") & expandedTypes
-    let compValues = bindSym("EntityId") & expandedValues
-    let archetype = archetypeFromSym(compTypes)
-
-    result.add nnkLetSection.newTree(
-      nnkIdentDefs.newTree(
-        entityComponents,
-        newEmptyNode(),
-        archetypeRecordGetter(w, compTypes),
-      )
-    )
-
-    result.add nnkLetSection.newTree(
-      nnkIdentDefs.newTree(
-        eidSlot,
-        newEmptyNode(),
-        newCall(bindSym("allocEntitySlot"), w),
-      )
-    )
-
-    let generationExpr = nnkDotExpr.newTree(eidSlot, ident("generation"))
-    let indexExpr = nnkDotExpr.newTree(eidSlot, ident("index"))
-    let entityId = newCall(bindSym("makeEntityId"), indexExpr, generationExpr)
-
-    result.add nnkAsgn.newTree(
-      nnkBracketExpr.newTree(nnkDotExpr.newTree(w, ident("entities")), indexExpr),
-      genEntityCtor(entityComponents, archetype, generationExpr)
-    )
-
-    genAssignComponents(w, compTypes, compValues, entityId, entityComponents, result)
-    result.add entityId
+    result.add genSpawnCall(w, bindSym("noEntity"), items, isRespawn = false)
   else:
-    let outArh = genSym(nskVar, "arh")
-    let outSlots = genSym(nskVar, "slots")
-    genRuntimeSpawnSetup(w, items, outArh, outSlots, entityComponents, result)
-
-    result.add nnkLetSection.newTree(
-      nnkIdentDefs.newTree(
-        eidSlot,
-        newEmptyNode(),
-        newCall(bindSym("allocEntitySlot"), w),
-      )
-    )
-
-    let generationExpr = nnkDotExpr.newTree(eidSlot, ident("generation"))
-    let indexExpr = nnkDotExpr.newTree(eidSlot, ident("index"))
-    let entityIdSym = genSym(nskLet, "entityId")
-
-    result.add quote do:
-      let `entityIdSym` = makeEntityId(`indexExpr`, `generationExpr`)
-      `w`.entities[`indexExpr`] = EntityRecord(
-        archetype: `outArh`,
-        index: int32(`entityComponents`[].components[0].len),
-        generation: `generationExpr`,
-      )
-
-    genRuntimeAssignComponents(items, entityIdSym, entityComponents, outSlots, result)
-    result.add entityIdSym
+    result.add genRuntimeSpawnCall(w, bindSym("noEntity"), items, isRespawn = false)
 
 
 proc addBodyToCall(call: NimNode, body: NimNode) =
@@ -368,25 +331,6 @@ macro add*(w: World, bodies: varargs[untyped]) =
   result = newCall(bindSym("spawnImpl"), w)
   for body in bodies: result.addBodyToCall(body)
   result = nnkDiscardStmt.newTree(result)
-
-
-proc preRemoveEntity(w: World, entity: EntityId) =
-  static: assert typeid(EntityId).int == 0
-
-  let ent = w.entities[entityIndex(entity)]
-  let oldComponents = w.archetypes[ent.archetype].addr
-
-  if w.iterDepth > 0:
-    for comp in oldComponents[].components.mitems:
-      callMoveOut(comp.addr, int(ent.index), nil)
-    cast[ptr UncheckedArray[EntityId]](oldComponents[].components[0].data)[][int(ent.index)] = noEntity
-    inc oldComponents[].tombstoneCount
-  else:
-    for comp in oldComponents[].components.mitems:
-      callRemove(comp.addr, int(ent.index), nil)
-    let eids = cast[ptr UncheckedArray[EntityId]](oldComponents[].components[0].data)
-    if int(ent.index) < oldComponents[].components[0].len:
-      w.entities[entityIndex(eids[int(ent.index)])].index = ent.index
 
 
 proc clone*(w: World, entity: EntityId): EntityId =
@@ -459,53 +403,11 @@ macro respawn*(w: World, entity: EntityId, components: varargs[typed]) =
   result = newStmtList()
 
   let (items, hasStatic) = collectSpawnItems(components[0..^1], result)
-  let entityComponents = genSym(nskLet, "entityComponents")
-  let entityId = genSym(nskLet, "entityId")
-  let savedGen = genSym(nskLet, "savedGen")
 
   if not hasStatic:
-    let (expandedTypes, expandedValues) = parseComponentsForSpawn(items)
-    let compTypes = bindSym("EntityId") & expandedTypes
-    let compValues = bindSym("EntityId") & expandedValues
-    let archetype = archetypeFromSym(compTypes)
-
-    result.add nnkLetSection.newTree(
-      nnkIdentDefs.newTree(
-        entityComponents,
-        newEmptyNode(),
-        archetypeRecordGetter(w, compTypes),
-      ),
-      nnkIdentDefs.newTree(
-        entityId,
-        newEmptyNode(),
-        entity,
-      )
-    )
-
-    let generationExpr = savedGen
-    let ctor = genEntityCtor(entityComponents, archetype, generationExpr)
-    result.add quote do:
-      let `savedGen` = `w`.entities[entityIndex(`entityId`)].generation
-      preRemoveEntity(`w`, `entityId`)
-      `w`.entities[entityIndex(`entityId`)] = `ctor`
-
-    genAssignComponents(w, compTypes, compValues, entityId, entityComponents, result)
+    result.add nnkDiscardStmt.newTree(genSpawnCall(w, entity, items, isRespawn = true))
   else:
-    let outArh = genSym(nskVar, "arh")
-    let outSlots = genSym(nskVar, "slots")
-    genRuntimeSpawnSetup(w, items, outArh, outSlots, entityComponents, result)
-
-    result.add quote do:
-      let `entityId` = `entity`
-      let `savedGen` = `w`.entities[entityIndex(`entityId`)].generation
-      preRemoveEntity(`w`, `entityId`)
-      `w`.entities[entityIndex(`entityId`)] = EntityRecord(
-        archetype: `outArh`,
-        index: int32(`entityComponents`[].components[0].len),
-        generation: `savedGen`,
-      )
-
-    genRuntimeAssignComponents(items, entityId, entityComponents, outSlots, result)
+    result.add nnkDiscardStmt.newTree(genRuntimeSpawnCall(w, entity, items, isRespawn = true))
 
 
 proc despawn*(w: World, entity: EntityId) =
