@@ -1,6 +1,6 @@
 # Ecs
 
-Simple entity-component-system pattern implementation for Nim in ~1500 lines of code, without dependecies
+Macro-based entity-component-system pattern implementation for Nim, without dependecies
 
 ## Example
 
@@ -138,4 +138,32 @@ echo w[counter, int]  # 3
 ```
 
 Note that `w[counter, string] = "hello"` here will raise an exception that component was not found. To add/remove components use `update`
+
+
+## Static components
+
+Types marked with `{.ecsStatic.}` makes ecs treat each unique object of this type like a diffirent type, this is useful for making layers and ordering.
+
+```nim
+import std/algorithm, ecs
+
+type
+  ZIndex {.ecsStatic.} = int
+
+  Circle = object
+    pos: tuple[x, y: int]
+    r: int
+  
+  Color = tuple[r, g, b, a: float]
+
+var w = World()
+w.add Circle(pos: (0, 0), r: 5), ZIndex 0, Color (1, 0, 0, 1)
+w.add Circle(pos: (3, 1), r: 4), ZIndex 1, Color (0, 1, 0, 1)
+w.add Circle(pos: (-1, 3), r: 4), ZIndex -1, Color (0, 0, 1, 1)
+w.add Circle(pos: (0, 0), r: 1), ZIndex 0, Color (1, 1, 1, 1)
+
+for z in w.everyUnique(ZIndex).sorted:
+  w.forEach (ZIndex z, Circle, Color):
+    ## draw...
+```
 
