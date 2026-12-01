@@ -2,6 +2,8 @@ import std/[tables, macros, strutils, algorithm, sequtils, hashes, macrocache, s
 import std/typetraits
 export tables.hasKey, tables.`[]`
 
+template ecsStatic*() {.pragma.}
+
 type
   TypeId* = distinct int
     ## stable hash of the component type name; 0 is reserved for EntityId
@@ -20,9 +22,10 @@ type
   ComponentRecord* = object
     data*: pointer     ## raw element buffer; cap*elementSize bytes allocated
     len*: int          ## element count
-    cap*: int          ## allocated capacity in elements
+    cap*: int          ## allocated capacity in elements (1 for {.ecsStatic.} components)
     elementSize*: int  ## sizeof(T)
     typ*: TypeId
+    baseTyp*: TypeId   ## 0 for normal components; base typeid(T) for {.ecsStatic.} components
     trace*: proc(rec: ptr ComponentRecord, env: pointer) {.nimcall.}
     destroy*: proc(rec: ptr ComponentRecord) {.nimcall.}
     remove*: proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.}
@@ -74,6 +77,34 @@ proc getRuntimeTypeInst(typ: NimNode): NimNode =
       break
 
 
+proc isTypeDescNode(x: NimNode): bool =
+  let ti = x.getTypeInst
+  ti.kind == nnkBracketExpr and ti.len >= 2 and
+    ti[0].kind in {nnkIdent, nnkSym} and ti[0].strVal.eqIdent("typedesc")
+
+
+proc isEcsStaticType(typNode: NimNode): bool =
+  var sym = typNode
+  if sym.kind == nnkBracketExpr and sym.len > 0:
+    sym = sym[0]
+  if sym.kind != nnkSym:
+    return false
+  let impl = sym.getImpl
+  if impl.kind == nnkTypeDef and impl[0].kind == nnkPragmaExpr:
+    let pragmas = impl[0][1]
+    for p in pragmas:
+      if p.kind in {nnkSym, nnkIdent} and p.strVal.eqIdent("ecsStatic"):
+        return true
+      elif p.kind == nnkDotExpr and p.len == 2 and
+           p[1].kind in {nnkSym, nnkIdent} and p[1].strVal.eqIdent("ecsStatic"):
+        return true
+  false
+
+
+proc isEcsStaticValue(x: NimNode): bool =
+  not isTypeDescNode(x) and isEcsStaticType(x.getRuntimeTypeInst)
+
+
 proc eqIdent(x: NimNode, idents: varargs[string]): bool =
   result = false
   for ident in idents:
@@ -85,6 +116,8 @@ macro quoteWithoutLineInfo(body: untyped): NimNode =
   proc aux(body: NimNode): NimNode =
     if body.kind == nnkAccQuoted and body.len == 1:
       result = body[0]
+    elif body.kind == nnkNilLit:
+      result = newCall(bindSym("newNilLit"))
     elif body.kind in nnkLiterals:
       result = newCall(bindSym("newLit"), body)
     elif body.kind == nnkEmpty:
@@ -143,8 +176,38 @@ proc typeidFromSym(typSym: NimNode): int =
       error("Unable to register diffirent types with same name: " & typ.repr, typSym)
     typeIdValues[i]
 
-macro typeid*(typ: typedesc): TypeId =
-  newCall(bindSym("TypeId"), newLit(typeidFromSym(typ)))
+proc mixStaticHash(baseTid: TypeId, valHash: Hash): TypeId {.inline.} =
+  ## produces a deterministic positive TypeId in [0x4000000000000001 .. 0x7FFFFFFFFFFFFFFF],
+  ## strictly disjoint from EntityId (0) and all normal type hashes ([1 .. 0x4000000000000000]).
+  var h = (uint64(baseTid.int) * 0x9e3779b97f4a7c15'u64) xor (uint64(valHash) + 0x517cc1b727220a95'u64)
+  h = (h xor (h shr 30)) * 0xbf58476d1ce4e5b9'u64
+  h = (h xor (h shr 27)) * 0x94d049bb133111eb'u64
+  h = h xor (h shr 31)
+  TypeId(int((h and 0x3FFFFFFFFFFFFFFE'u64) or 0x4000000000000001'u64))
+
+proc ecsStaticHash*[T](x: T): Hash {.inline.} =
+  mixin hash
+  when compiles(hash(x)):
+    hash(x)
+  elif T is distinct:
+    ecsStaticHash(distinctBase(x))
+  elif T is ref:
+    hash(cast[pointer](x))
+  else:
+    {.error: "ecsStatic type `" & $T & "` must support `hash`".}
+
+proc ecsStaticTypeIdImpl*[T](baseTid: TypeId, val: T): TypeId {.inline.} =
+  mixStaticHash(baseTid, ecsStaticHash(val))
+
+
+macro typeid*(x: typed): TypeId =
+  if isTypeDescNode(x):
+    newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+  elif isEcsStaticValue(x):
+    let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+    newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, x)
+  else:
+    error("typeid expects a type or an {.ecsStatic.} value, got " & x.repr, x)
 
 
 proc `==`*(a, b: TypeId): bool {.borrow.}
@@ -167,14 +230,40 @@ const entityId_typeid {.used.} = typeid(EntityId)
 proc archetypeFromSym(typs: openArray[NimNode]): Archetype =
   for typ in typs:
     result.add TypeId(typeidFromSym(typ))
-  result = result.sortedByIt(it.int)
+  result = result.sortedByIt(it.int).deduplicate(isSorted = true)
+
+
+proc buildRuntimeArchetype*(tids: openArray[TypeId]): Archetype =
+  result = @tids
+  result.sort(proc(a, b: TypeId): int = cmp(a.int, b.int))
+  result = result.deduplicate(isSorted = true)
 
 
 proc newLit(x: TypeId): NimNode =
   newCall(bindSym("TypeId"), newLit(x.int))
 
 macro archetype*(typs: varargs[typed]): Archetype =
-  newLit(archetypeFromSym(typs[0..^1]))
+  var hasRuntime = false
+  for typ in typs:
+    if isTypeDescNode(typ):
+      if isEcsStaticType(typ.getRuntimeTypeInst):
+        error("cannot use bare {.ecsStatic.} type `" & typ.getRuntimeTypeInst.repr & "` in archetype; pass a value", typ)
+    elif isEcsStaticValue(typ):
+      hasRuntime = true
+    else:
+      error("archetype expects types or {.ecsStatic.} values, got " & typ.repr, typ)
+
+  if not hasRuntime:
+    newLit(archetypeFromSym(typs[0..^1]))
+  else:
+    var arr = nnkBracket.newTree()
+    for typ in typs:
+      if isEcsStaticValue(typ):
+        let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(typ)))
+        arr.add newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, typ)
+      else:
+        arr.add newCall(bindSym("TypeId"), newLit(typeidFromSym(typ)))
+    newCall(bindSym("buildRuntimeArchetype"), arr)
 
 
 
@@ -244,12 +333,24 @@ proc `=destroy`(x: ComponentRecord) {.raises: [Exception].} =
     dealloc(x.data)
 
 proc `=copy`(dst: var ComponentRecord, src: ComponentRecord) =
+  if dst.addr == src.addr: return
+  if dst.data != nil:
+    `=destroy`(dst)
   dst.elementSize = src.elementSize
   dst.typ = src.typ
+  dst.baseTyp = src.baseTyp
   dst.trace = src.trace; dst.destroy = src.destroy
   dst.remove = src.remove; dst.moveOut = src.moveOut
+  dst.copy = src.copy
   dst.data = nil; dst.len = 0; dst.cap = 0
-  if src.len > 0:
+  if src.baseTyp != TypeId(0):
+    if src.cap > 0:
+      assert src.trace == nil, "=copy of non-trivially copyable ComponentRecord not supported"
+      dst.data = alloc0(max(src.elementSize, 1))
+      if src.elementSize > 0:
+        copyMem(dst.data, src.data, src.elementSize)
+      dst.len = src.len; dst.cap = 1
+  elif src.len > 0:
     assert src.trace == nil, "=copy of non-trivially copyable ComponentRecord not supported"
     dst.data = alloc(src.len * src.elementSize)
     copyMem(dst.data, src.data, src.len * src.elementSize)
@@ -285,9 +386,61 @@ proc queryHas_impl(q: ComponentsQuery, qarh: static Archetype, tid: static TypeI
   const i = qarh.find(tid)
   return i != -1 and q[i] != nil
 
+proc queryHas_rt*(q: ComponentsQuery, qarh: Archetype, tid: TypeId): bool {.inline.} =
+  let i = qarh.find(tid)
+  return i != -1 and q[i] != nil
+
 proc queryThe_impl[T](q: ComponentsQuery, qarh: static Archetype, tid: static TypeId, entIdx: int): var T =
   const i = qarh.find(tid)
   return cast[ptr UncheckedArray[T]](q[i][].data)[][entIdx]
+
+proc queryColumnData*(q: ComponentsQuery, qarh: Archetype, tid: TypeId): pointer {.inline.} =
+  let i = qarh.find(tid)
+  assert i != -1 and q[i] != nil, "component not found in query"
+  q[i][].data
+
+
+macro queryHasDispatch*(q: ComponentsQuery, qarh: Archetype, isStaticArh: static bool, x: typed): bool =
+  if isTypeDescNode(x):
+    let rt = x.getRuntimeTypeInst
+    if isEcsStaticType(rt):
+      error("cannot use bare {.ecsStatic.} type `" & rt.repr & "` in `has`; pass a value", x)
+    let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+    if isStaticArh:
+      newCall(bindSym("queryHas_rt"), q, qarh, tid)
+    else:
+      newCall(bindSym("queryHas_impl"), q, qarh, tid)
+  elif isEcsStaticValue(x):
+    let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+    let tid = newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, x)
+    newCall(bindSym("queryHas_rt"), q, qarh, tid)
+  else:
+    error("`has` expects a component type or `{.ecsStatic.}` value, got " & x.repr, x)
+
+
+macro queryTheDispatch*(q: ComponentsQuery, qarh: Archetype, isStaticArh: static bool, entIdx: int, x: typed): untyped =
+  if isTypeDescNode(x):
+    let rt = x.getRuntimeTypeInst
+    if isEcsStaticType(rt):
+      error("cannot use bare {.ecsStatic.} type `" & rt.repr & "` in `the`; pass a value", x)
+    let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+    if isStaticArh:
+      quote do:
+        cast[ptr UncheckedArray[`rt`]](queryColumnData(`q`, `qarh`, `tid`))[][`entIdx`]
+    else:
+      quote do:
+        queryThe_impl[`rt`](`q`, `qarh`, `tid`, `entIdx`)
+  elif isEcsStaticValue(x):
+    let rt = x.getRuntimeTypeInst
+    let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+    let tid = newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, x)
+    let tmp = genSym(nskLet, "staticVal")
+    quote do:
+      (block:
+        let `tmp`: `rt` = cast[ptr UncheckedArray[`rt`]](queryColumnData(`q`, `qarh`, `tid`))[][0]
+        `tmp`)
+  else:
+    error("`the` expects a component type or `{.ecsStatic.}` value, got " & x.repr, x)
 
 
 proc queryItemCount(q: ComponentsQuery): int =
@@ -296,49 +449,68 @@ proc queryItemCount(q: ComponentsQuery): int =
       return arr[].len
 
 
+proc collectQueryLeaves(n: NimNode, leaves: var seq[NimNode]) {.compileTime.} =
+  if (
+    n.kind == nnkInfix and n.len == 3 and n[0].kind in {nnkIdent, nnkSym} and
+    n[0].eqIdent("or", "|", "and", "&", "xor")
+  ):
+    collectQueryLeaves(n[1], leaves)
+    collectQueryLeaves(n[2], leaves)
+  elif n.kind in {nnkTupleConstr, nnkPar, nnkStmtList}:
+    for x in n:
+      collectQueryLeaves(x, leaves)
+  elif n.kind == nnkExprColonExpr and n.len == 2 and n[0].kind == nnkIdent:
+    var queryPart = n[1]
+    if queryPart.kind == nnkInfix and queryPart.len == 3 and queryPart[0].eqIdent("||"):
+      queryPart = queryPart[1]
+    collectQueryLeaves(queryPart, leaves)
+  elif n.kind in {nnkCommand, nnkCall, nnkBracketExpr, nnkPrefix} and n.len == 2 and n[0].eqIdent("opt", "?"):
+    collectQueryLeaves(n[1], leaves)
+  elif n.kind in {nnkCommand, nnkCall, nnkBracketExpr, nnkPrefix} and n.len == 2 and n[0].eqIdent("not", "!"):
+    collectQueryLeaves(n[1], leaves)
+  else:
+    if n.kind == nnkVarTy and n.len == 1:
+      leaves.add n[0]
+    else:
+      leaves.add n
 
-macro forEach*(w: World, query: untyped, body: untyped) =
+
+type
+  QueryLeafInfo = object
+    rt: NimNode
+    tidExpr: NimNode
+    isStatic: bool
+    isVar: bool
+
+  PendingQueryBinding = object
+    name: string
+    nameN: NimNode
+    node: NimNode
+    orLeaves: seq[QueryLeafInfo]
+    hasDefaultValue: bool
+    defaultValue: NimNode
+
+
+macro forEachTyped*(w: World, query: untyped, body: untyped, leaves: varargs[typed]) =
   result = newStmtList()
 
+  var staticPrelude = newStmtList()
   var outCond = newEmptyNode()
-  var outArchetype: seq[NimNode]
-  var outVars: Table[string, NimNode]  # name -> `template name: Typ = [ptr seq[`typ`]](`query`[0])[][idx]`
-  var varType = newEmptyNode()
+  var outArchetypeLeaves: seq[QueryLeafInfo]
+  var pendingBindings: seq[PendingQueryBinding]
+  var seenBindNames: HashSet[string]
+  var leafCursor = 0
+
   let arh = ident("arh")
-  let carh = nskConst.gensym("arh")
   let cqueries = nskLet.gensym("queries")
   let cquery = nskForVar.gensym("query")
   let idx = genSym(nskLet, "idx")
   let outerIdx = genSym(nskVar, "outerIdx")
-  let hasTemplate = quote do:
-    template has(t: typedesc): bool {.used.} = queryHas_impl(`cquery`, `carh`, typeid(t))
-  let theTemplate = quote do:
-    template the(t: typedesc): auto {.used.} = queryThe_impl[t](`cquery`, `carh`, typeid(t), `idx`)
-  
-
-  proc typWithoutModifiers(t: NimNode): NimNode =
-    if t.kind == nnkVarTy: return t[0]
-    else: t
-
-  proc collectOrTypes(node: NimNode): seq[NimNode] =
-    if node.kind == nnkInfix and node.len == 3 and node[0].eqIdent("|", "or"):
-      result.add collectOrTypes(node[1])
-      result.add collectOrTypes(node[2])
-    elif node.kind in {nnkPar, nnkTupleConstr} and node.len == 1:
-      result.add collectOrTypes(node[0])
-    else:
-      result.add node
-
-
-  template subTrQuery(n: NimNode, cond: NimNode) {.dirty.} =
-    trQuery(n, cond, outArchetype, outVars, varType, flag_opt, flag_not)
 
   proc trQuery(
     n: NimNode,
     outCond: var NimNode,
-    outArchetype: var seq[NimNode],
-    outVars: var Table[string, NimNode],
-    varType: var NimNode,
+    visitedLeaves: var seq[QueryLeafInfo],
     flag_opt: bool,
     flag_not: bool,
   ) =
@@ -351,140 +523,247 @@ macro forEach*(w: World, query: untyped, body: untyped) =
     ):
       var lhsCond = newEmptyNode()
       var rhsCond = newEmptyNode()
-      subTrQuery(n[1], lhsCond)
-      subTrQuery(n[2], rhsCond)
+      trQuery(n[1], lhsCond, visitedLeaves, flag_opt, flag_not)
+      trQuery(n[2], rhsCond, visitedLeaves, flag_opt, flag_not)
 
       if lhsCond.kind == nnkEmpty:
         outCond = rhsCond
       elif rhsCond.kind == nnkEmpty:
         outCond = lhsCond
-      elif n[0].eqident("or", "|"):
+      elif n[0].eqIdent("or", "|"):
         outCond = nnkInfix.newTree(bindSym("or"), lhsCond, rhsCond)
       elif n[0].eqIdent("and", "&"):
         outCond = nnkInfix.newTree(bindSym("and"), lhsCond, rhsCond)
-      elif n[0].eqident("xor"):
+      elif n[0].eqIdent("xor"):
         outCond = nnkInfix.newTree(bindSym("xor"), lhsCond, rhsCond)
       else:
         error("forgot to add handling for this operator", n[0])
-    
+
     # (Component1, x: Component2, (...), ...)
     elif n.kind in {nnkTupleConstr, nnkPar, nnkStmtList}:
       for x in n:
         var cond = newEmptyNode()
-        subTrQuery(x, cond)
+        trQuery(x, cond, visitedLeaves, flag_opt, flag_not)
         if cond.kind != nnkEmpty:
           if outCond.kind == nnkEmpty:
             outCond = cond
           else:
             outCond = nnkInfix.newTree(bindSym("and"), outCond, cond)
-    
+
     # name: ComponentType
     # name: ComponentType || defaultValue
     elif n.kind == nnkExprColonExpr and n.len == 2 and n[0].kind == nnkIdent:
       var defaultValue = newEmptyNode()
       var queryPart = n[1]
       var hasDefaultValue = false
-      if queryPart.kind == nnkInfix and queryPart.len == 3 and queryPart[0].eqident("||"):
+      if queryPart.kind == nnkInfix and queryPart.len == 3 and queryPart[0].eqIdent("||"):
         hasDefaultValue = true
         queryPart = queryPart[1]
         defaultValue = n[1][2]
 
+      var subLeaves: seq[QueryLeafInfo]
       if hasDefaultValue:
-        let flag_opt = true
-        subTrQuery(queryPart, outCond)
+        trQuery(queryPart, outCond, subLeaves, flag_opt = true, flag_not = flag_not)
       else:
-        subTrQuery(queryPart, outCond)
+        trQuery(queryPart, outCond, subLeaves, flag_opt = flag_opt, flag_not = flag_not)
+
+      for lf in subLeaves:
+        visitedLeaves.add lf
 
       let name = n[0].strVal.nimIdentNormalize
-      let seqType = varType.typWithoutModifiers
+      if name notin seenBindNames:
+        seenBindNames.incl name
+        pendingBindings.add PendingQueryBinding(
+          name: name,
+          nameN: n[0],
+          node: n,
+          orLeaves: subLeaves,
+          hasDefaultValue: hasDefaultValue,
+          defaultValue: defaultValue,
+        )
 
-      if not outVars.hasKey(name):
-        if varType.kind == nnkEmpty:
-          error("expected component type", n)
-        if hasDefaultValue and varType.kind == nnkVarTy:
-          error("defaulted component bindings do not support `var` components", n)
-
-        let nameN = n[0]
-        let orTypes = collectOrTypes(queryPart)
-
-        if orTypes.len > 1:
-          ## union query: the bound value is of the FIRST listed type.
-          ## an entity that instead has one of the other listed types
-          ## gets that component implicitly converted to the first type (via converters).
-          ## the matched archetype is guaranteed to have at least one of the listed types,
-          ## but not necessarily a given one - so each column is read only when present
-          ## (reading an absent column's nil data pointer would crash).
-          if varType.kind == nnkVarTy:
-            error("union component bindings do not support `var` components", n)
-          let firstType = orTypes[0]
-          var chainExpr =
-            if hasDefaultValue: defaultValue
-            else: quote do: default(`firstType`)
-          for i in countdown(orTypes.high, 0):
-            let t = orTypes[i]
-            let prevChain = chainExpr
-            chainExpr = quote do:
-              (if queryHas_impl(`cquery`, `carh`, typeid(`t`)):
-                block:
-                  # `let` with an explicit type triggers the implicit converter
-                  # from `t` to `firstType` (identity when `t` is `firstType`)
-                  let converted {.used.}: `firstType` =
-                    cast[ptr UncheckedArray[`t`]](`cquery`[static(find(`carh`, typeid(`t`)))][].data)[][`idx`]
-                  converted
-              else: `prevChain`)
-          outVars[name] = quoteWithoutLineInfo do:
-            let `nameN`: `firstType` = `chainExpr`
-
-        elif hasDefaultValue:
-          outVars[name] = quoteWithoutLineInfo do:
-            let `nameN`: `varType` =
-              if has(`varType`):
-                cast[ptr UncheckedArray[`seqType`]](`cquery`[static(find(`carh`, typeid(`varType`)))][].data)[][`idx`]
-              else:
-                `defaultValue`
-        else:
-          let castedValue = quote do: cast[ptr UncheckedArray[`seqType`]](`cquery`[static(find(`carh`, typeid(`varType`)))][].data)[][`idx`]
-          outVars[name] = quote do:
-            template `nameN`: `varType` {.used.} = `castedValue`
-    
     # opt Typ
     # ? Typ
     elif n.kind in {nnkCommand, nnkCall, nnkBracketExpr, nnkPrefix} and n.len == 2 and n[0].eqIdent("opt", "?"):
-      let flag_opt = true
-      subTrQuery(n[1], outCond)
-    
+      trQuery(n[1], outCond, visitedLeaves, flag_opt = true, flag_not = flag_not)
+
     # not Typ
     # ! Typ
     elif n.kind in {nnkCommand, nnkCall, nnkBracketExpr, nnkPrefix} and n.len == 2 and n[0].eqIdent("not", "!"):
-      let flag_not = not flag_not
-      subTrQuery(n[1], outCond)
-    
-    # ComponentType
+      trQuery(n[1], outCond, visitedLeaves, flag_opt = flag_opt, flag_not = not flag_not)
+
+    # ComponentType or {.ecsStatic.} value
     else:
+      let isVar = n.kind == nnkVarTy and n.len == 1
+      let leaf = leaves[leafCursor]
+      inc leafCursor
+
+      let rt = leaf.getRuntimeTypeInst
+      var leafInfo: QueryLeafInfo
+
+      if isTypeDescNode(leaf):
+        if isEcsStaticType(rt):
+          error("cannot query bare {.ecsStatic.} type `" & rt.repr & "`; pass a value or iterate with `world.everyUnique(" & rt.repr & ")`", n)
+        leafInfo = QueryLeafInfo(
+          rt: rt,
+          tidExpr: newCall(bindSym("TypeId"), newLit(typeidFromSym(leaf))),
+          isStatic: false,
+          isVar: isVar,
+        )
+      elif isEcsStaticValue(leaf):
+        if isVar:
+          error("cannot bind `{.ecsStatic.}` component as `var`; use `update` to change it", n)
+        let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(leaf)))
+        let tidSym = genSym(nskLet, "staticTid")
+        staticPrelude.add quote do:
+          let `tidSym` = ecsStaticTypeIdImpl(`baseTid`, `leaf`)
+        leafInfo = QueryLeafInfo(
+          rt: rt,
+          tidExpr: tidSym,
+          isStatic: true,
+          isVar: false,
+        )
+      else:
+        error("expected component type or `{.ecsStatic.}` value in query, got `" & n.repr & "` of type `" & rt.repr & "`", n)
+
       if not flag_not:
-        outArchetype.add n
+        outArchetypeLeaves.add leafInfo
+        visitedLeaves.add leafInfo
 
       if not flag_opt:
         if flag_not:
-          outCond = newCall(bindSym("notin"), newCall(bindSym("typeid"), n), arh)
+          outCond = newCall(bindSym("notin"), leafInfo.tidExpr, arh)
         else:
-          outCond = newCall(bindSym("contains"), arh, newCall(bindSym("typeid"), n))
-      
-      varType = n
-  
+          outCond = newCall(bindSym("contains"), arh, leafInfo.tidExpr)
 
-  trQuery(query, outCond, outArchetype, outVars, varType, flag_opt=false, flag_not=false)
+  var topVisited: seq[QueryLeafInfo]
+  trQuery(query, outCond, topVisited, flag_opt = false, flag_not = false)
+
+  if outCond.kind == nnkEmpty:
+    outCond = bindSym("true")
 
   # Always include EntityId in carh so cquery[0] is always the EntityId array pointer
-  let entityIdSym = bindSym("EntityId")
-  if not outArchetype.anyIt(it.kind in {nnkSym, nnkIdent} and it.strVal.eqIdent("EntityId")):
-    outArchetype.add entityIdSym
+  var hasEntityId = false
+  for lf in outArchetypeLeaves:
+    if not lf.isStatic and lf.rt.kind in {nnkSym, nnkIdent} and lf.rt.strVal.eqIdent("EntityId"):
+      hasEntityId = true
+      break
+  if not hasEntityId:
+    outArchetypeLeaves.add QueryLeafInfo(
+      rt: bindSym("EntityId"),
+      tidExpr: newCall(bindSym("TypeId"), newLit(0)),
+      isStatic: false,
+      isVar: false,
+    )
 
-  let tc = newCall(bindSym("archetype"), outArchetype)
-  let vars = newStmtList(outVars.values.toSeq)
+  let hasStaticInArh = outArchetypeLeaves.anyIt(it.isStatic)
+  let carh =
+    if hasStaticInArh: genSym(nskLet, "arh")
+    else: genSym(nskConst, "arh")
+  let hasStaticInArhLit = newLit(hasStaticInArh)
+
+  var preLoopStmts = newStmtList()
+  var vars = newStmtList()
+
+  proc makeColIdx(lf: QueryLeafInfo): NimNode =
+    if hasStaticInArh:
+      let colSym = genSym(nskLet, "colIdx")
+      let tidExpr = lf.tidExpr
+      preLoopStmts.add quote do:
+        let `colSym` = find(`carh`, `tidExpr`)
+      colSym
+    else:
+      let tidExpr = lf.tidExpr
+      quote do: static(find(`carh`, `tidExpr`))
+
+  proc makeReadExpr(lf: QueryLeafInfo, colIdxExpr: NimNode): NimNode =
+    let seqType = lf.rt
+    if lf.isStatic:
+      quote do: cast[ptr UncheckedArray[`seqType`]](`cquery`[`colIdxExpr`][].data)[][0]
+    else:
+      quote do: cast[ptr UncheckedArray[`seqType`]](`cquery`[`colIdxExpr`][].data)[][`idx`]
+
+  for b in pendingBindings:
+    if b.orLeaves.len == 0:
+      error("expected component type", b.node)
+    let nameN = b.nameN
+
+    if b.orLeaves.len > 1:
+      for lf in b.orLeaves:
+        if lf.isVar:
+          error("union component bindings do not support `var` components", b.node)
+      let firstType = b.orLeaves[0].rt
+      var chainExpr =
+        if b.hasDefaultValue: b.defaultValue
+        else: quote do: default(`firstType`)
+      for i in countdown(b.orLeaves.high, 0):
+        let lf = b.orLeaves[i]
+        let colIdxExpr = makeColIdx(lf)
+        let readExpr = makeReadExpr(lf, colIdxExpr)
+        let prevChain = chainExpr
+        chainExpr = quote do:
+          (if `colIdxExpr` != -1 and `cquery`[`colIdxExpr`] != nil:
+            block:
+              let converted {.used.}: `firstType` = `readExpr`
+              converted
+          else: `prevChain`)
+      vars.add quoteWithoutLineInfo do:
+        let `nameN`: `firstType` = `chainExpr`
+    else:
+      let lf = b.orLeaves[0]
+      if b.hasDefaultValue and lf.isVar:
+        error("defaulted component bindings do not support `var` components", b.node)
+      let rt = lf.rt
+      let colIdxExpr = makeColIdx(lf)
+      let readExpr = makeReadExpr(lf, colIdxExpr)
+
+      if b.hasDefaultValue:
+        let defVal = b.defaultValue
+        let condExpr = quote do: (`colIdxExpr` != -1 and `cquery`[`colIdxExpr`] != nil)
+        vars.add quoteWithoutLineInfo do:
+          let `nameN`: `rt` =
+            if `condExpr`:
+              `readExpr`
+            else:
+              `defVal`
+      elif lf.isStatic:
+        let tmp = genSym(nskLet, "staticBind")
+        vars.add quote do:
+          template `nameN`: `rt` {.used.} =
+            (block:
+              let `tmp`: `rt` = `readExpr`
+              `tmp`)
+      else:
+        let varType = if lf.isVar: nnkVarTy.newTree(rt) else: rt
+        vars.add quote do:
+          template `nameN`: `varType` {.used.} = `readExpr`
+
+  let hasTemplate = quote do:
+    template has(t: untyped): bool {.used.} = queryHasDispatch(`cquery`, `carh`, `hasStaticInArhLit`, t)
+  let theTemplate = quote do:
+    template the(t: untyped): auto {.used.} = queryTheDispatch(`cquery`, `carh`, `hasStaticInArhLit`, `idx`, t)
+
+  if staticPrelude.len > 0:
+    result.add staticPrelude
+
+  if not hasStaticInArh:
+    var symList: seq[NimNode]
+    for lf in outArchetypeLeaves:
+      symList.add lf.rt
+    let tc = newLit(archetypeFromSym(symList))
+    result.add quote do:
+      const `carh` = `tc`
+  else:
+    var tidArr = nnkBracket.newTree()
+    for lf in outArchetypeLeaves:
+      tidArr.add lf.tidExpr
+    result.add quote do:
+      let `carh` = buildRuntimeArchetype(`tidArr`)
+
+  if preLoopStmts.len > 0:
+    result.add preLoopStmts
 
   result.add quote do:
-    const `carh` = `tc`
     let `cqueries` = componentQueryAllWithOptional(
       `w`,
       proc(`arh`: Archetype): bool = `outCond`,
@@ -509,6 +788,14 @@ macro forEach*(w: World, query: untyped, body: untyped) =
       dec `w`.iterDepth
       if `w`.iterDepth == 0:
         compactAllTombstones(`w`)
+
+
+macro forEach*(w: World, query: untyped, body: untyped) =
+  var leaves: seq[NimNode]
+  collectQueryLeaves(query, leaves)
+  result = newCall(bindSym("forEachTyped"), w, query, body)
+  for leaf in leaves:
+    result.add leaf
 
 
 
@@ -541,6 +828,15 @@ proc compRecEnsureCap(r: ptr ComponentRecord, newLen: int) =
 proc genericRemove(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
   let src = rec
   let es = src.elementSize
+  if src.baseTyp != TypeId(0):
+    if moveTo != nil:
+      if moveTo.cap == 0:
+        moveTo.data = alloc0(max(es, 1))
+        if es > 0: copyMem(moveTo.data, src.data, es)
+        moveTo.cap = 1
+      moveTo.len += 1
+    src.len -= 1
+    return
   if moveTo != nil:
     let dst = moveTo
     compRecEnsureCap(dst, dst.len + 1)
@@ -555,6 +851,14 @@ proc genericRemove(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord
 proc genericMoveOut(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
   let src = rec
   let es = src.elementSize
+  if src.baseTyp != TypeId(0):
+    if moveTo != nil:
+      if moveTo.cap == 0:
+        moveTo.data = alloc0(max(es, 1))
+        if es > 0: copyMem(moveTo.data, src.data, es)
+        moveTo.cap = 1
+      moveTo.len += 1
+    return
   if moveTo != nil:
     let dst = moveTo
     compRecEnsureCap(dst, dst.len + 1)
@@ -572,6 +876,13 @@ proc callMoveOut(comp: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord)
 
 proc genericCopy(rec: ptr ComponentRecord, srcIdx: int, dst: ptr ComponentRecord) {.nimcall.} =
   let es = rec.elementSize
+  if rec.baseTyp != TypeId(0):
+    if dst.cap == 0:
+      dst.data = alloc0(max(es, 1))
+      if es > 0: copyMem(dst.data, rec.data, es)
+      dst.cap = 1
+    dst.len += 1
+    return
   compRecEnsureCap(dst, dst.len + 1)
   copyMem(cast[pointer](cast[int](dst.data) + dst.len * es),
           cast[pointer](cast[int](rec.data) + srcIdx * es), es)
@@ -582,95 +893,202 @@ proc callCopy(comp: ptr ComponentRecord, srcIdx: int, dst: ptr ComponentRecord) 
   else: genericCopy(comp, srcIdx, dst)
 
 
+proc genComponentRecordObj(typ: NimNode, tid: NimNode, baseTid: int, isStatic: bool): NimNode {.compileTime.} =
+  if not isStatic:
+    let trivialBranch = nnkObjConstr.newTree(
+      bindSym("ComponentRecord"),
+      nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
+      nnkExprColonExpr.newTree(ident("typ"), tid),
+    )
+
+    let fullBranch = nnkObjConstr.newTree(
+      bindSym("ComponentRecord"),
+      nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
+      nnkExprColonExpr.newTree(ident("typ"), tid),
+
+      # trace*: proc(rec: ptr ComponentRecord, env: pointer) {.nimcall.}
+      nnkExprColonExpr.newTree(
+        ident("trace"), (quote do:
+          proc(rec: ptr ComponentRecord, env: pointer) {.nimcall.} =
+            let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
+            var i = 0
+            while i < rec.len:
+              doTraceElem(srcArr[][i], env)
+              inc i
+        )
+      ),
+      # destroy*: proc(rec: ptr ComponentRecord) {.nimcall.}
+      nnkExprColonExpr.newTree(
+        ident("destroy"), (quote do:
+          proc(rec: ptr ComponentRecord) {.nimcall.} =
+            let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
+            var i = 0
+            while i < rec.len:
+              doDestroyElem(srcArr[][i])
+              inc i
+            if rec.data != nil: dealloc(rec.data)
+            rec.data = nil; rec.len = 0; rec.cap = 0
+        )
+      ),
+      # remove*: proc(rec: ptr ComponentRecord, i: int, dst: ptr ComponentRecord) {.nimcall.}
+      nnkExprColonExpr.newTree(
+        ident("remove"), (quote do:
+          proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
+            let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
+            if moveTo != nil:
+              let dst = moveTo
+              compRecEnsureCap(dst, dst.len + 1)
+              cast[ptr UncheckedArray[`typ`]](dst.data)[][dst.len] = move srcArr[][i]
+              dst.len += 1
+            if i != rec.len - 1: srcArr[][i] = move srcArr[][rec.len - 1]
+            doDestroyElem(srcArr[][rec.len - 1])
+            rec.len -= 1
+        )
+      ),
+      # moveOut*: proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.}
+      nnkExprColonExpr.newTree(
+        ident("moveOut"), (quote do:
+          proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
+            let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
+            if moveTo != nil:
+              let dst = moveTo
+              compRecEnsureCap(dst, dst.len + 1)
+              cast[ptr UncheckedArray[`typ`]](dst.data)[][dst.len] = move srcArr[][i]
+              dst.len += 1
+        )
+      ),
+      # copy*: proc(rec: ptr ComponentRecord, i: int, dst: ptr ComponentRecord) {.nimcall.}
+      nnkExprColonExpr.newTree(
+        ident("copy"), (quote do:
+          proc(rec: ptr ComponentRecord, srcIdx: int, dst: ptr ComponentRecord) {.nimcall.} =
+            compRecEnsureCap(dst, dst.len + 1)
+            cast[ptr UncheckedArray[`typ`]](dst.data)[][dst.len] =
+              cast[ptr UncheckedArray[`typ`]](rec.data)[][srcIdx]
+            dst.len += 1
+        )
+      ),
+    )
+
+    let trivialCond = newCall(bindSym("supportsCopyMem"), nnkBracketExpr.newTree(ident("typedesc"), typ))
+    result = nnkWhenStmt.newTree(
+      nnkElifBranch.newTree(trivialCond, trivialBranch),
+      nnkElse.newTree(fullBranch)
+    )
+  else:
+    let baseTidNode = newCall(bindSym("TypeId"), newLit(baseTid))
+    let trivialBranch = nnkObjConstr.newTree(
+      bindSym("ComponentRecord"),
+      nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
+      nnkExprColonExpr.newTree(ident("typ"), tid),
+      nnkExprColonExpr.newTree(ident("baseTyp"), baseTidNode),
+    )
+
+    let fullBranch = nnkObjConstr.newTree(
+      bindSym("ComponentRecord"),
+      nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
+      nnkExprColonExpr.newTree(ident("typ"), tid),
+      nnkExprColonExpr.newTree(ident("baseTyp"), baseTidNode),
+
+      nnkExprColonExpr.newTree(
+        ident("trace"), (quote do:
+          proc(rec: ptr ComponentRecord, env: pointer) {.nimcall.} =
+            if rec.cap > 0 and rec.data != nil:
+              let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
+              doTraceElem(srcArr[][0], env)
+        )
+      ),
+      nnkExprColonExpr.newTree(
+        ident("destroy"), (quote do:
+          proc(rec: ptr ComponentRecord) {.nimcall.} =
+            if rec.cap > 0 and rec.data != nil:
+              let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
+              doDestroyElem(srcArr[][0])
+            if rec.data != nil: dealloc(rec.data)
+            rec.data = nil; rec.len = 0; rec.cap = 0
+        )
+      ),
+      nnkExprColonExpr.newTree(
+        ident("remove"), (quote do:
+          proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
+            if moveTo != nil:
+              if moveTo.cap == 0:
+                moveTo.data = alloc0(max(sizeof(`typ`), 1))
+                cast[ptr UncheckedArray[`typ`]](moveTo.data)[][0] =
+                  cast[ptr UncheckedArray[`typ`]](rec.data)[][0]
+                moveTo.cap = 1
+              moveTo.len += 1
+            rec.len -= 1
+        )
+      ),
+      nnkExprColonExpr.newTree(
+        ident("moveOut"), (quote do:
+          proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
+            if moveTo != nil:
+              if moveTo.cap == 0:
+                moveTo.data = alloc0(max(sizeof(`typ`), 1))
+                cast[ptr UncheckedArray[`typ`]](moveTo.data)[][0] =
+                  cast[ptr UncheckedArray[`typ`]](rec.data)[][0]
+                moveTo.cap = 1
+              moveTo.len += 1
+        )
+      ),
+      nnkExprColonExpr.newTree(
+        ident("copy"), (quote do:
+          proc(rec: ptr ComponentRecord, srcIdx: int, dst: ptr ComponentRecord) {.nimcall.} =
+            if dst.cap == 0:
+              dst.data = alloc0(max(sizeof(`typ`), 1))
+              cast[ptr UncheckedArray[`typ`]](dst.data)[][0] =
+                cast[ptr UncheckedArray[`typ`]](rec.data)[][0]
+              dst.cap = 1
+            dst.len += 1
+        )
+      ),
+    )
+
+    let trivialCond = newCall(bindSym("supportsCopyMem"), nnkBracketExpr.newTree(ident("typedesc"), typ))
+    result = nnkWhenStmt.newTree(
+      nnkElifBranch.newTree(trivialCond, trivialBranch),
+      nnkElse.newTree(fullBranch)
+    )
+
+
 macro componentRecordConstructorFromSym(x: typed): ComponentRecord =
   let typ = x.getRuntimeTypeInst
   let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(x)))
+  genComponentRecordObj(typ, tid, 0, false)
 
-  let trivialBranch = nnkObjConstr.newTree(
-    bindSym("ComponentRecord"),
-    nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
-    nnkExprColonExpr.newTree(ident("typ"), tid),
-  )
 
-  let fullBranch = nnkObjConstr.newTree(
-    bindSym("ComponentRecord"),
-    nnkExprColonExpr.newTree(ident("elementSize"), newCall(bindSym("sizeof"), typ)),
-    nnkExprColonExpr.newTree(ident("typ"), tid),
-    
-    # trace*: proc(rec: ptr ComponentRecord, env: pointer) {.nimcall.}
-    nnkExprColonExpr.newTree(
-      ident("trace"), (quote do:
-        proc(rec: ptr ComponentRecord, env: pointer) {.nimcall.} =
-          let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
-          var i = 0
-          while i < rec.len:
-            doTraceElem(srcArr[][i], env)
-            inc i
-      )
+macro componentRecordFactoryFromSym(x: typed): untyped =
+  let typ = x.getRuntimeTypeInst
+  let baseTid = typeidFromSym(x)
+  let isStatic = isEcsStaticType(typ)
+  let tidParam = genSym(nskParam, "tid")
+  let body = genComponentRecordObj(typ, tidParam, baseTid, isStatic)
+  nnkLambda.newTree(
+    newEmptyNode(),
+    newEmptyNode(),
+    newEmptyNode(),
+    nnkFormalParams.newTree(
+      bindSym("ComponentRecord"),
+      nnkIdentDefs.newTree(tidParam, bindSym("TypeId"), newEmptyNode())
     ),
-    # destroy*: proc(rec: ptr ComponentRecord) {.nimcall.}
-    nnkExprColonExpr.newTree(
-      ident("destroy"), (quote do:
-        proc(rec: ptr ComponentRecord) {.nimcall.} =
-          let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
-          var i = 0
-          while i < rec.len:
-            doDestroyElem(srcArr[][i])
-            inc i
-          if rec.data != nil: dealloc(rec.data)
-          rec.data = nil; rec.len = 0; rec.cap = 0
-      )
-    ),
-    # remove*: proc(rec: ptr ComponentRecord, i: int, dst: ptr ComponentRecord) {.nimcall.}
-    nnkExprColonExpr.newTree(
-      ident("remove"), (quote do:
-        proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
-          let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
-          if moveTo != nil:
-            let dst = moveTo
-            compRecEnsureCap(dst, dst.len + 1)
-            cast[ptr UncheckedArray[`typ`]](dst.data)[][dst.len] = move srcArr[][i]
-            dst.len += 1
-          if i != rec.len - 1: srcArr[][i] = move srcArr[][rec.len - 1]
-          doDestroyElem(srcArr[][rec.len - 1])
-          rec.len -= 1
-      )
-    ),
-    # moveOut*: proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.}
-    nnkExprColonExpr.newTree(
-      ident("moveOut"), (quote do:
-        proc(rec: ptr ComponentRecord, i: int, moveTo: ptr ComponentRecord) {.nimcall.} =
-          let srcArr = cast[ptr UncheckedArray[`typ`]](rec.data)
-          if moveTo != nil:
-            let dst = moveTo
-            compRecEnsureCap(dst, dst.len + 1)
-            cast[ptr UncheckedArray[`typ`]](dst.data)[][dst.len] = move srcArr[][i]
-            dst.len += 1
-      )
-    ),
-    # copy*: proc(rec: ptr ComponentRecord, i: int, dst: ptr ComponentRecord) {.nimcall.}
-    nnkExprColonExpr.newTree(
-      ident("copy"), (quote do:
-        proc(rec: ptr ComponentRecord, srcIdx: int, dst: ptr ComponentRecord) {.nimcall.} =
-          compRecEnsureCap(dst, dst.len + 1)
-          cast[ptr UncheckedArray[`typ`]](dst.data)[][dst.len] =
-            cast[ptr UncheckedArray[`typ`]](rec.data)[][srcIdx]
-          dst.len += 1
-      )
-    ),
-  )
-
-  let trivialCond = newCall(bindSym("supportsCopyMem"), nnkBracketExpr.newTree(ident("typedesc"), typ))
-  result = nnkWhenStmt.newTree(
-    nnkElifBranch.newTree(trivialCond, trivialBranch),
-    nnkElse.newTree(fullBranch)
+    nnkPragma.newTree(ident("nimcall")),
+    newEmptyNode(),
+    body
   )
 
 
 proc addToRecord*[T](wc: var ComponentRecord, val: T) =
-  compRecEnsureCap(wc.addr, wc.len + 1)
-  cast[ptr T](cast[int](wc.data) + wc.len * sizeof(T))[] = val
-  wc.len += 1
+  if wc.baseTyp != TypeId(0):
+    if wc.cap == 0:
+      wc.data = alloc0(max(sizeof(T), 1))
+      cast[ptr UncheckedArray[T]](wc.data)[][0] = val
+      wc.cap = 1
+    wc.len += 1
+  else:
+    compRecEnsureCap(wc.addr, wc.len + 1)
+    cast[ptr T](cast[int](wc.data) + wc.len * sizeof(T))[] = val
+    wc.len += 1
 
 
 proc archetypeRecordGetter(w: NimNode, components: seq[NimNode]): NimNode =
@@ -763,27 +1181,82 @@ proc allocEntitySlot(w: World): tuple[index: int, generation: int32] =
     w.entities.setLen(w.entities.len + 1)
 
 
-proc parseComponentsForSpawn(components: openArray[NimNode], scope: NimNode): tuple[types: seq[NimNode], values: seq[NimNode]] =
-  var exists: Table[int, tuple[groupId: int, idx: int]]  # typeId -> groupId
+type
+  RuntimeCompSpec* = object
+    tid*: TypeId
+    groupId*: int
+    origIdx*: int
+    factory*: proc(tid: TypeId): ComponentRecord {.nimcall.}
+
+proc resolveRuntimeArchetype*(
+  w: World,
+  specs: openArray[RuntimeCompSpec],
+  outArh: var Archetype,
+  outSlots: var seq[int],
+): ptr ArchetypeRecord =
+  var active: seq[RuntimeCompSpec]
+  outSlots = newSeq[int](specs.len)
+  for i in 0..<outSlots.len:
+    outSlots[i] = -1
+
+  for s in specs:
+    var found = -1
+    for j in 0..<active.len:
+      if active[j].tid == s.tid:
+        found = j
+        break
+    if found != -1:
+      if active[found].groupId == s.groupId:
+        raise ValueError.newException("component of this type has already been listed")
+      else:
+        active[found] = s
+    else:
+      active.add s
+
+  active.sort(proc(a, b: RuntimeCompSpec): int = cmp(a.tid.int, b.tid.int))
+
+  outArh = newSeq[TypeId](active.len)
+  for colIdx, s in active:
+    outArh[colIdx] = s.tid
+    outSlots[s.origIdx] = colIdx
+
+  let pt = w.archetypes.mgetOrPut(outArh, ArchetypeRecord()).addr
+  if pt[].components.len == 0:
+    pt[].components = newSeq[ComponentRecord](active.len)
+    for colIdx, s in active:
+      pt[].components[colIdx] = s.factory(s.tid)
+  pt
+
+
+type
+  ParsedSpawnItem = object
+    typ: NimNode
+    val: NimNode
+    groupId: int
+    isStatic: bool
+
+proc collectSpawnItems(components: openArray[NimNode], scope: NimNode): tuple[items: seq[ParsedSpawnItem], hasStatic: bool] =
   var lastGroupId = 0
 
-  proc addToRes(comp, val: NimNode, types, values: var seq[NimNode], groupId: int) =
-    let tid = comp.typeidFromSym
-    if tid in exists:
-      if exists[tid].groupId == groupId:
-        error("component of this type has already been listed", comp)
-      else:
-        types[exists[tid].idx] = comp
-        values[exists[tid].idx] = val
-        exists[tid].groupId = groupId
-    elif tid == typeid(EntityId).int:
-      error("unable to add EntityId as a component for Entity", comp)
-    else:
-      types.add comp
-      values.add val
-      exists[tid] = (groupId, types.high)
+  proc pushItem(typNode, valNode: NimNode, groupId: int, items: var seq[ParsedSpawnItem], hasStatic: var bool, scope: NimNode) =
+    if typNode.typeidFromSym == typeid(EntityId).int:
+      error("unable to add EntityId as a component for Entity", typNode)
+    let rt = typNode.getRuntimeTypeInst
+    let isStatic = isEcsStaticType(rt)
+    var boundVal = valNode
+    if isStatic:
+      hasStatic = true
+      if valNode.kind != nnkBracketExpr:
+        let tmp = genSym(nskLet, "staticComp")
+        scope.add nnkLetSection.newTree(
+          nnkIdentDefs.newTree(tmp, newEmptyNode(), valNode)
+        )
+        boundVal = tmp
+    items.add ParsedSpawnItem(typ: typNode, val: boundVal, groupId: groupId, isStatic: isStatic)
 
   for comp in components[0..^1]:
+    if isTypeDescNode(comp):
+      error("expected component value, got type " & comp.repr, comp)
     let ti = comp.getTypeInst()
     if ti.kind == nnkTupleConstr:
       inc lastGroupId
@@ -792,49 +1265,157 @@ proc parseComponentsForSpawn(components: openArray[NimNode], scope: NimNode): tu
         nnkIdentDefs.newTree(tmp, newEmptyNode(), comp)
       )
       for i in 0..<ti.len:
-        addToRes(ti[i], nnkBracketExpr.newTree(tmp, newLit(i)), result.types, result.values, lastGroupId)
+        pushItem(ti[i], nnkBracketExpr.newTree(tmp, newLit(i)), lastGroupId, result.items, result.hasStatic, scope)
     else:
-      addToRes(comp, comp, result.types, result.values, 0)
+      pushItem(comp, comp, 0, result.items, result.hasStatic, scope)
+
+
+proc parseComponentsForSpawn(items: seq[ParsedSpawnItem]): tuple[types: seq[NimNode], values: seq[NimNode]] =
+  var exists: Table[int, tuple[groupId: int, idx: int]]  # typeId -> groupId
+  for item in items:
+    let tid = item.typ.typeidFromSym
+    if tid in exists:
+      if exists[tid].groupId == item.groupId:
+        error("component of this type has already been listed", item.typ)
+      else:
+        result.types[exists[tid].idx] = item.typ
+        result.values[exists[tid].idx] = item.val
+        exists[tid].groupId = item.groupId
+    else:
+      result.types.add item.typ
+      result.values.add item.val
+      exists[tid] = (item.groupId, result.types.high)
+
+
+proc genRuntimeSpawnSetup(
+  w: NimNode,
+  items: seq[ParsedSpawnItem],
+  outArhSym, outSlotsSym, entityComponentsSym: NimNode,
+  scope: var NimNode,
+) =
+  # Compile-time duplicate check for non-static components in the same group
+  var nonStaticSeen: Table[int, int]
+  for item in items:
+    if not item.isStatic:
+      let tid = item.typ.typeidFromSym
+      if tid in nonStaticSeen and nonStaticSeen[tid] == item.groupId:
+        error("component of this type has already been listed", item.typ)
+      nonStaticSeen[tid] = item.groupId
+
+  let specsBracket = nnkBracket.newTree()
+  # Index 0 is always EntityId
+  specsBracket.add nnkObjConstr.newTree(
+    bindSym("RuntimeCompSpec"),
+    nnkExprColonExpr.newTree(ident("tid"), newCall(bindSym("TypeId"), newLit(0))),
+    nnkExprColonExpr.newTree(ident("groupId"), newLit(-1)),
+    nnkExprColonExpr.newTree(ident("origIdx"), newLit(0)),
+    nnkExprColonExpr.newTree(ident("factory"), newCall(bindSym("componentRecordFactoryFromSym"), bindSym("EntityId"))),
+  )
+
+  for i, item in items:
+    let rt = item.typ.getRuntimeTypeInst
+    let tidExpr =
+      if item.isStatic:
+        let baseTid = newCall(bindSym("TypeId"), newLit(item.typ.typeidFromSym))
+        newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, item.val)
+      else:
+        newCall(bindSym("TypeId"), newLit(item.typ.typeidFromSym))
+    specsBracket.add nnkObjConstr.newTree(
+      bindSym("RuntimeCompSpec"),
+      nnkExprColonExpr.newTree(ident("tid"), tidExpr),
+      nnkExprColonExpr.newTree(ident("groupId"), newLit(item.groupId)),
+      nnkExprColonExpr.newTree(ident("origIdx"), newLit(i + 1)),
+      nnkExprColonExpr.newTree(ident("factory"), newCall(bindSym("componentRecordFactoryFromSym"), rt)),
+    )
+
+  scope.add quote do:
+    var `outArhSym`: Archetype
+    var `outSlotsSym`: seq[int]
+    let `entityComponentsSym` = resolveRuntimeArchetype(`w`, `specsBracket`, `outArhSym`, `outSlotsSym`)
+
+
+proc genRuntimeAssignComponents(
+  items: seq[ParsedSpawnItem],
+  entityId, entityComponentsSym, outSlotsSym: NimNode,
+  scope: var NimNode,
+) =
+  scope.add quote do:
+    `entityComponentsSym`[].components[`outSlotsSym`[0]].addToRecord(`entityId`)
+  for i, item in items:
+    let slotIdxLit = newLit(i + 1)
+    let val = item.val
+    scope.add quote do:
+      if `outSlotsSym`[`slotIdxLit`] != -1:
+        `entityComponentsSym`[].components[`outSlotsSym`[`slotIdxLit`]].addToRecord(`val`)
 
 
 macro spawnImpl*(w: World, components: varargs[typed]): EntityId =
   result = newStmtList()
 
-  let (expandedTypes, expandedValues) = parseComponentsForSpawn(components[0..^1], result)
-  let compTypes = bindSym("EntityId") & expandedTypes
-  let compValues = bindSym("EntityId") & expandedValues
-  let archetype = archetypeFromSym(compTypes)
+  let (items, hasStatic) = collectSpawnItems(components[0..^1], result)
   let entityComponents = genSym(nskLet, "entityComponents")
   let eidSlot = genSym(nskLet, "eidSlot")
 
-  result.add nnkLetSection.newTree(
-    nnkIdentDefs.newTree(
-      entityComponents,
-      newEmptyNode(),
-      archetypeRecordGetter(w, compTypes),
+  if not hasStatic:
+    let (expandedTypes, expandedValues) = parseComponentsForSpawn(items)
+    let compTypes = bindSym("EntityId") & expandedTypes
+    let compValues = bindSym("EntityId") & expandedValues
+    let archetype = archetypeFromSym(compTypes)
+
+    result.add nnkLetSection.newTree(
+      nnkIdentDefs.newTree(
+        entityComponents,
+        newEmptyNode(),
+        archetypeRecordGetter(w, compTypes),
+      )
     )
-  )
 
-  result.add nnkLetSection.newTree(
-    nnkIdentDefs.newTree(
-      eidSlot,
-      newEmptyNode(),
-      newCall(bindSym("allocEntitySlot"), w),
+    result.add nnkLetSection.newTree(
+      nnkIdentDefs.newTree(
+        eidSlot,
+        newEmptyNode(),
+        newCall(bindSym("allocEntitySlot"), w),
+      )
     )
-  )
 
-  let generationExpr = nnkDotExpr.newTree(eidSlot, ident("generation"))
-  let indexExpr = nnkDotExpr.newTree(eidSlot, ident("index"))
-  let entityId = newCall(bindSym("makeEntityId"), indexExpr, generationExpr)
+    let generationExpr = nnkDotExpr.newTree(eidSlot, ident("generation"))
+    let indexExpr = nnkDotExpr.newTree(eidSlot, ident("index"))
+    let entityId = newCall(bindSym("makeEntityId"), indexExpr, generationExpr)
 
-  result.add nnkAsgn.newTree(
-    nnkBracketExpr.newTree(nnkDotExpr.newTree(w, ident("entities")), indexExpr),
-    genEntityCtor(entityComponents, archetype, generationExpr)
-  )
+    result.add nnkAsgn.newTree(
+      nnkBracketExpr.newTree(nnkDotExpr.newTree(w, ident("entities")), indexExpr),
+      genEntityCtor(entityComponents, archetype, generationExpr)
+    )
 
-  genAssignComponents(w, compTypes, compValues, entityId, entityComponents, result)
+    genAssignComponents(w, compTypes, compValues, entityId, entityComponents, result)
+    result.add entityId
+  else:
+    let outArh = genSym(nskVar, "arh")
+    let outSlots = genSym(nskVar, "slots")
+    genRuntimeSpawnSetup(w, items, outArh, outSlots, entityComponents, result)
 
-  result.add entityId
+    result.add nnkLetSection.newTree(
+      nnkIdentDefs.newTree(
+        eidSlot,
+        newEmptyNode(),
+        newCall(bindSym("allocEntitySlot"), w),
+      )
+    )
+
+    let generationExpr = nnkDotExpr.newTree(eidSlot, ident("generation"))
+    let indexExpr = nnkDotExpr.newTree(eidSlot, ident("index"))
+    let entityIdSym = genSym(nskLet, "entityId")
+
+    result.add quote do:
+      let `entityIdSym` = makeEntityId(`indexExpr`, `generationExpr`)
+      `w`.entities[`indexExpr`] = EntityRecord(
+        archetype: `outArh`,
+        index: int32(`entityComponents`[].components[0].len),
+        generation: `generationExpr`,
+      )
+
+    genRuntimeAssignComponents(items, entityIdSym, entityComponents, outSlots, result)
+    result.add entityIdSym
 
 
 proc preRemoveEntity(w: World, entity: EntityId) =
@@ -897,6 +1478,7 @@ proc teleportClone*(dest, src: World, entity: EntityId): EntityId =
       destArc[].components.add ComponentRecord(
         elementSize: c.elementSize,
         typ: c.typ,
+        baseTyp: c.baseTyp,
         trace: c.trace,
         destroy: c.destroy,
         remove: c.remove,
@@ -924,35 +1506,54 @@ proc teleportClone*(dest, src: World, entity: EntityId): EntityId =
 macro respawn*(w: World, entity: EntityId, components: varargs[typed]) =
   result = newStmtList()
 
-  let (expandedTypes, expandedValues) = parseComponentsForSpawn(components[0..^1], result)
-  let compTypes = bindSym("EntityId") & expandedTypes
-  let compValues = bindSym("EntityId") & expandedValues
-  let archetype = archetypeFromSym(compTypes)
+  let (items, hasStatic) = collectSpawnItems(components[0..^1], result)
   let entityComponents = genSym(nskLet, "entityComponents")
   let entityId = genSym(nskLet, "entityId")
   let savedGen = genSym(nskLet, "savedGen")
 
-  result.add nnkLetSection.newTree(
-    nnkIdentDefs.newTree(
-      entityComponents,
-      newEmptyNode(),
-      archetypeRecordGetter(w, compTypes),
-    ),
-    nnkIdentDefs.newTree(
-      entityId,
-      newEmptyNode(),
-      entity,
+  if not hasStatic:
+    let (expandedTypes, expandedValues) = parseComponentsForSpawn(items)
+    let compTypes = bindSym("EntityId") & expandedTypes
+    let compValues = bindSym("EntityId") & expandedValues
+    let archetype = archetypeFromSym(compTypes)
+
+    result.add nnkLetSection.newTree(
+      nnkIdentDefs.newTree(
+        entityComponents,
+        newEmptyNode(),
+        archetypeRecordGetter(w, compTypes),
+      ),
+      nnkIdentDefs.newTree(
+        entityId,
+        newEmptyNode(),
+        entity,
+      )
     )
-  )
 
-  let generationExpr = savedGen
-  let ctor = genEntityCtor(entityComponents, archetype, generationExpr)
-  result.add quote do:
-    let `savedGen` = `w`.entities[entityIndex(`entityId`)].generation
-    preRemoveEntity(`w`, `entityId`)
-    `w`.entities[entityIndex(`entityId`)] = `ctor`
+    let generationExpr = savedGen
+    let ctor = genEntityCtor(entityComponents, archetype, generationExpr)
+    result.add quote do:
+      let `savedGen` = `w`.entities[entityIndex(`entityId`)].generation
+      preRemoveEntity(`w`, `entityId`)
+      `w`.entities[entityIndex(`entityId`)] = `ctor`
 
-  genAssignComponents(w, compTypes, compValues, entityId, entityComponents, result)
+    genAssignComponents(w, compTypes, compValues, entityId, entityComponents, result)
+  else:
+    let outArh = genSym(nskVar, "arh")
+    let outSlots = genSym(nskVar, "slots")
+    genRuntimeSpawnSetup(w, items, outArh, outSlots, entityComponents, result)
+
+    result.add quote do:
+      let `entityId` = `entity`
+      let `savedGen` = `w`.entities[entityIndex(`entityId`)].generation
+      preRemoveEntity(`w`, `entityId`)
+      `w`.entities[entityIndex(`entityId`)] = EntityRecord(
+        archetype: `outArh`,
+        index: int32(`entityComponents`[].components[0].len),
+        generation: `savedGen`,
+      )
+
+    genRuntimeAssignComponents(items, entityId, entityComponents, outSlots, result)
 
 
 proc despawn*(w: World, entity: EntityId) =
@@ -997,12 +1598,17 @@ proc componentIndexOf(ar: ArchetypeRecord, tid: TypeId): int =
 # --- update ----
 # ===============
 
+type
+  UpdateCompFactory* = tuple
+    tid: TypeId
+    factory: proc(tid: TypeId): ComponentRecord {.nimcall.}
+
 proc ensureArchetypeRecordForUpdate(
   w: World,
   oldArh: Archetype,
   newArh: Archetype,
   addArh: Archetype,
-  addRecords: seq[proc: ComponentRecord {.nimcall.}],
+  addRecords: seq[UpdateCompFactory],
 ): ptr ArchetypeRecord =
   let outAr = w.archetypes.mgetOrPut(newArh, ArchetypeRecord()).addr
   if outAr[].components.len != 0:
@@ -1016,37 +1622,35 @@ proc ensureArchetypeRecordForUpdate(
       outAr[].components.add ComponentRecord(
         elementSize: oldComp.elementSize,
         typ: oldComp.typ,
+        baseTyp: oldComp.baseTyp,
         trace: oldComp.trace,
         destroy: oldComp.destroy,
         remove: oldComp.remove,
         moveOut: oldComp.moveOut,
+        copy: oldComp.copy,
       )
-
-  var builtRecords: seq[ComponentRecord]
-  for makeRecord in addRecords:
-    builtRecords.add makeRecord()
 
   for addComp in addArh:
     if addComp in newArh and componentIndexOf(outAr[], addComp) == -1:
-      for ncr in builtRecords:
-        if ncr.typ == addComp:
-          outAr[].components.add ncr
+      for af in addRecords:
+        if af.tid == addComp:
+          outAr[].components.add af.factory(addComp)
           break
 
   sort(outAr[].components, proc(a, b: ComponentRecord): int = cmp(a.typ.int, b.typ.int))
   outAr
 
 
-proc updateEntityArchetype(
+proc updateEntityArchetype*(
   w: World,
   entity: EntityId,
   addArh: Archetype,
   removeArh: Archetype,
-  addRecords: seq[proc: ComponentRecord {.nimcall.}],
+  addRecords: seq[UpdateCompFactory],
 ): EntityRecord =
   let oldEnt = w.entities[entityIndex(entity)]
   let oldArh = oldEnt.archetype
-  let newArh = ((oldArh.toHashSet + addArh.toHashSet) - removeArh.toHashSet).toSeq.sortedByIt(it.int)
+  let newArh = ((oldArh.toHashSet - removeArh.toHashSet) + addArh.toHashSet).toSeq.sortedByIt(it.int)
   if newArh == oldArh:
     return oldEnt
 
@@ -1088,7 +1692,7 @@ proc updateEntityArchetype(
   w.entities[entityIndex(entity)]
 
 
-proc setOrInsertComponent[T](ar: var ArchetypeRecord, idx: int, tid: TypeId, value: sink T) =
+proc setOrInsertComponent*[T](ar: var ArchetypeRecord, idx: int, tid: TypeId, value: sink T) =
   let i = componentIndexOf(ar, tid)
   assert i != -1, "component was not found in destination archetype"
 
@@ -1096,9 +1700,119 @@ proc setOrInsertComponent[T](ar: var ArchetypeRecord, idx: int, tid: TypeId, val
   if comp.len == idx:
     comp[].addToRecord(value)
   elif idx < comp.len:
-    cast[ptr UncheckedArray[T]](comp.data)[][idx] = value
+    if comp.baseTyp == TypeId(0):
+      cast[ptr UncheckedArray[T]](comp.data)[][idx] = value
   else:
     assert false, "component array is out of sync with entity indices"
+
+
+macro updateTyped*(w: World, entity: EntityId, addCount: static int, items: varargs[typed]) =
+  result = newStmtList()
+
+  var addValSyms: seq[NimNode]
+  var addTidExprs: seq[NimNode]
+  var addFactoryTuples = nnkBracket.newTree()
+  var addHasRuntime = false
+
+  for i in 0..<addCount:
+    let item = items[i]
+    if isTypeDescNode(item):
+      error("expected component value to add, got type " & item.repr, item)
+    let rt = item.getRuntimeTypeInst
+    if rt.kind in {nnkIdent, nnkSym} and rt.strVal.eqIdent("EntityId"):
+      error("unable to add EntityId as a component for Entity", item)
+
+    let valSym = genSym(nskLet, "addVal")
+    result.add nnkLetSection.newTree(
+      nnkIdentDefs.newTree(valSym, newEmptyNode(), item)
+    )
+    addValSyms.add valSym
+
+    var tidExpr: NimNode
+    if isEcsStaticType(rt):
+      addHasRuntime = true
+      let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(item)))
+      let tidSym = genSym(nskLet, "addTid")
+      result.add quote do:
+        let `tidSym` = ecsStaticTypeIdImpl(`baseTid`, `valSym`)
+      tidExpr = tidSym
+    else:
+      tidExpr = newCall(bindSym("TypeId"), newLit(typeidFromSym(item)))
+
+    addTidExprs.add tidExpr
+    let factoryExpr = newCall(bindSym("componentRecordFactoryFromSym"), rt)
+    addFactoryTuples.add nnkTupleConstr.newTree(
+      nnkExprColonExpr.newTree(ident("tid"), tidExpr),
+      nnkExprColonExpr.newTree(ident("factory"), factoryExpr),
+    )
+
+  var removeTidExprs: seq[NimNode]
+  var removeHasRuntime = false
+
+  for i in addCount..<items.len:
+    let item = items[i]
+    let rt = item.getRuntimeTypeInst
+    if rt.kind in {nnkIdent, nnkSym} and rt.strVal.eqIdent("EntityId"):
+      error("EntityId cannot be removed from entity archetype", item)
+
+    if isTypeDescNode(item):
+      if isEcsStaticType(rt):
+        error("cannot remove bare {.ecsStatic.} type `" & rt.repr & "`; specify a value", item)
+      removeTidExprs.add newCall(bindSym("TypeId"), newLit(typeidFromSym(item)))
+    elif isEcsStaticValue(item):
+      removeHasRuntime = true
+      let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(item)))
+      let tidSym = genSym(nskLet, "remTid")
+      result.add quote do:
+        let `tidSym` = ecsStaticTypeIdImpl(`baseTid`, `item`)
+      removeTidExprs.add tidSym
+    else:
+      removeTidExprs.add newCall(bindSym("TypeId"), newLit(typeidFromSym(item)))
+
+  let addArh =
+    if addTidExprs.len == 0:
+      newLit(Archetype @[])
+    elif not addHasRuntime:
+      var addTypes: seq[NimNode]
+      for i in 0..<addCount:
+        addTypes.add items[i]
+      newLit(archetypeFromSym(addTypes))
+    else:
+      var arr = nnkBracket.newTree()
+      for t in addTidExprs: arr.add t
+      newCall(bindSym("buildRuntimeArchetype"), arr)
+
+  let removeArh =
+    if removeTidExprs.len == 0:
+      newLit(Archetype @[])
+    elif not removeHasRuntime:
+      var remTypes: seq[NimNode]
+      for i in addCount..<items.len:
+        remTypes.add items[i]
+      newLit(archetypeFromSym(remTypes))
+    else:
+      var arr = nnkBracket.newTree()
+      for t in removeTidExprs: arr.add t
+      newCall(bindSym("buildRuntimeArchetype"), arr)
+
+  let addRecordsSeq =
+    if addCount == 0:
+      quote do: newSeq[UpdateCompFactory]()
+    else:
+      nnkPrefix.newTree(ident("@"), addFactoryTuples)
+
+  let ent = genSym(nskLet, "ent")
+  let components = genSym(nskLet, "components")
+
+  result.add quote do:
+    let `ent` = updateEntityArchetype(`w`, `entity`, `addArh`, `removeArh`, `addRecordsSeq`)
+    let `components` = `w`.archetypes[`ent`.archetype].addr
+
+  for i in 0..<addCount:
+    let valSym = addValSyms[i]
+    let tidExpr = addTidExprs[i]
+    result.add quote do:
+      setOrInsertComponent(`components`[], int(`ent`.index), `tidExpr`, `valSym`)
 
 
 macro update*(w: World, entity: EntityId, bodies: varargs[untyped]) =
@@ -1108,13 +1822,6 @@ macro update*(w: World, entity: EntityId, bodies: varargs[untyped]) =
         flatten(x, outNodes)
     else:
       outNodes.add n
-
-  proc componentTypeNode(n: NimNode): NimNode =
-    case n.kind
-    of nnkCall, nnkCommand, nnkObjConstr, nnkBracketExpr:
-      n[0]
-    else:
-      n
 
   var addBodies: seq[NimNode]
   var removeBodies: seq[NimNode]
@@ -1133,58 +1840,11 @@ macro update*(w: World, entity: EntityId, bodies: varargs[untyped]) =
       else:
         addBodies.add node
 
-  var addTypes: seq[NimNode]
+  result = newCall(bindSym("updateTyped"), w, entity, newLit(addBodies.len))
   for x in addBodies:
-    addTypes.add componentTypeNode(x)
-
-  var removeTypes: seq[NimNode]
+    result.add x
   for x in removeBodies:
-    removeTypes.add componentTypeNode(x)
-
-  for typ in removeTypes:
-    if typ.kind in {nnkIdent, nnkSym} and typ.strVal.eqIdent("EntityId"):
-      error("EntityId cannot be removed from entity archetype", typ)
-
-  let addArh =
-    if addTypes.len == 0:
-      newLit(Archetype @[])
-    else:
-      newCall(bindSym("archetype"), addTypes)
-
-  let removeArh =
-    if removeTypes.len == 0:
-      newLit(Archetype @[])
-    else:
-      newCall(bindSym("archetype"), removeTypes)
-
-  var addRecords = nnkBracket.newTree()
-  for typ in addTypes:
-    addRecords.add nnkLambda.newTree(
-      newEmptyNode(),
-      newEmptyNode(),
-      newEmptyNode(),
-      nnkFormalParams.newTree(
-        bindSym("ComponentRecord")
-      ),
-      nnkPragma.newTree(
-        ident("nimcall")
-      ),
-      newEmptyNode(),
-      newCall(bindSym("componentRecordConstructorFromSym"), typ)
-    )
-
-  let addRecordsSeq = nnkPrefix.newTree(ident("@"), addRecords)
-
-  let ent = genSym(nskLet, "ent")
-  let components = genSym(nskLet, "components")
-
-  result = quote do:
-    let `ent` = updateEntityArchetype(`w`, `entity`, `addArh`, `removeArh`, `addRecordsSeq`)
-    let `components` = `w`.archetypes[`ent`.archetype].addr
-
-  for body in addBodies:
-    result.add quote do:
-      setOrInsertComponent(`components`[], int(`ent`.index), typeid(typeof(`body`)), `body`)
+    result.add x
 
 
 proc addBodyToCall(call: NimNode, body: NimNode) =
@@ -1209,47 +1869,116 @@ macro add*(w: World, bodies: varargs[untyped]) =
   result = nnkDiscardStmt.newTree(result)
 
 
+macro componentQueryKey(comp: typed): untyped =
+  if isTypeDescNode(comp) or isEcsStaticValue(comp):
+    comp
+  else:
+    comp.getRuntimeTypeInst
 
 template appendComponentIf*(w: World, comp, cond) =
   var entities: seq[EntityId]
-  w.forEach (id: EntityId, cond, not typeof(comp)):
+  w.forEach (id: EntityId, cond, not componentQueryKey(comp)):
     entities.add id
   for ent in entities:
     w.update ent: add comp
 
 template removeComponentIf*(w: World, comp, cond) =
   var entities: seq[EntityId]
-  w.forEach (id: EntityId, cond, typeof(comp)):
+  w.forEach (id: EntityId, cond, componentQueryKey(comp)):
     entities.add id
   for ent in entities:
     w.update ent: remove comp
 
 
+proc everyUniquePtrs*(w: World, baseTid: TypeId): seq[pointer] =
+  var seen: HashSet[TypeId]
+  for _, v in w.archetypes.mpairs:
+    if v.components.len == 0 or v.components[0].len <= v.tombstoneCount:
+      continue
+    for comp in v.components.mitems:
+      if comp.baseTyp == baseTid and comp.cap > 0 and comp.typ notin seen:
+        seen.incl comp.typ
+        result.add comp.data
 
-proc getComponentPtr(w: World, ent: EntityId, componentTypeId: TypeId, sizeof: int): pointer =
+
+macro everyUnique*(w: World, typ: typedesc): untyped =
+  let rt = typ.getRuntimeTypeInst
+  if not isEcsStaticType(rt):
+    error("everyUnique expects a type annotated with {.ecsStatic.}, got " & rt.repr, typ)
+  let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(typ)))
+  let ptrsSym = genSym(nskLet, "ptrs")
+  let resSym = genSym(nskVar, "res")
+  let iSym = genSym(nskForVar, "i")
+  let pSym = genSym(nskForVar, "p")
+  quote do:
+    block:
+      let `ptrsSym` = everyUniquePtrs(`w`, `baseTid`)
+      var `resSym`: seq[`rt`]
+      `resSym`.setLen(`ptrsSym`.len)
+      for `iSym`, `pSym` in `ptrsSym`:
+        `resSym`[`iSym`] = cast[ptr UncheckedArray[`rt`]](`pSym`)[][0]
+      `resSym`
+
+
+proc getComponentPtr*(w: World, ent: EntityId, componentTypeId: TypeId, sizeof: int): pointer =
   ## note: this proc is slow
   let entRec = w.entities[entityIndex(ent)]
   if componentTypeId notin entRec.archetype: raise ValueError.newException("Component not found")
   let i = entRec.archetype.find(componentTypeId)
-  return cast[pointer](cast[int](w.archetypes[entRec.archetype].components[i].data) + sizeof * int(entRec.index))
+  let comp = w.archetypes[entRec.archetype].components[i].addr
+  if comp.baseTyp != TypeId(0):
+    return comp.data
+  return cast[pointer](cast[int](comp.data) + sizeof * int(entRec.index))
 
-proc hasComponentImpl(w: World, ent: EntityId, componentTypeId: TypeId): bool =
+proc hasComponentImpl*(w: World, ent: EntityId, componentTypeId: TypeId): bool =
   entityIndex(ent) < w.entities.len and componentTypeId in w.entities[entityIndex(ent)].archetype
-  
 
-template `[]`*(w: World, ent: EntityId, componentType: typedesc): auto =
-  bind getComponentPtr
-  bind typeid
-  cast[ptr componentType](getComponentPtr(w, ent, typeid(componentType), sizeof(componentType)))[]
 
-template `[]=`*(w: World, ent: EntityId, componentType: typedesc, v: auto) =
-  bind getComponentPtr
-  bind typeid
-  cast[ptr componentType](getComponentPtr(w, ent, typeid(componentType), sizeof(componentType)))[] = v
+macro `[]`*(w: World, ent: EntityId, comp: typed): untyped =
+  let rt = comp.getRuntimeTypeInst
+  if isTypeDescNode(comp):
+    if isEcsStaticType(rt):
+      error("cannot index bare {.ecsStatic.} type `" & rt.repr & "`; pass a value", comp)
+    let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(comp)))
+    quote do:
+      cast[ptr `rt`](getComponentPtr(`w`, `ent`, `tid`, sizeof(`rt`)))[]
+  elif isEcsStaticValue(comp):
+    let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(comp)))
+    let tid = newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, comp)
+    let tmp = genSym(nskLet, "staticCompVal")
+    quote do:
+      (block:
+        let `tmp`: `rt` = cast[ptr UncheckedArray[`rt`]](getComponentPtr(`w`, `ent`, `tid`, sizeof(`rt`)))[][0]
+        `tmp`)
+  else:
+    error("expected component type or `{.ecsStatic.}` value, got " & comp.repr, comp)
 
-template hasComponent*(w: World, ent: EntityId, componentType: typedesc): bool =
-  bind hasComponentImpl
-  hasComponentImpl(w, ent, typeid(componentType))
+macro `[]=`*(w: World, ent: EntityId, comp: typed, v: untyped): untyped =
+  let rt = comp.getRuntimeTypeInst
+  if isTypeDescNode(comp):
+    if isEcsStaticType(rt):
+      error("cannot mutate `{.ecsStatic.}` component `" & rt.repr & "` in-place; use `update`", comp)
+    let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(comp)))
+    quote do:
+      cast[ptr `rt`](getComponentPtr(`w`, `ent`, `tid`, sizeof(`rt`)))[] = `v`
+  elif isEcsStaticValue(comp):
+    error("cannot mutate `{.ecsStatic.}` component in-place; use `update`", comp)
+  else:
+    error("expected component type, got " & comp.repr, comp)
+
+macro hasComponent*(w: World, ent: EntityId, comp: typed): bool =
+  let rt = comp.getRuntimeTypeInst
+  if isTypeDescNode(comp):
+    if isEcsStaticType(rt):
+      error("cannot check bare {.ecsStatic.} type `" & rt.repr & "` in `hasComponent`; pass a value", comp)
+    let tid = newCall(bindSym("TypeId"), newLit(typeidFromSym(comp)))
+    newCall(bindSym("hasComponentImpl"), w, ent, tid)
+  elif isEcsStaticValue(comp):
+    let baseTid = newCall(bindSym("TypeId"), newLit(typeidFromSym(comp)))
+    let tid = newCall(bindSym("ecsStaticTypeIdImpl"), baseTid, comp)
+    newCall(bindSym("hasComponentImpl"), w, ent, tid)
+  else:
+    error("`hasComponent` expects a component type or `{.ecsStatic.}` value, got " & comp.repr, comp)
 
 
 
